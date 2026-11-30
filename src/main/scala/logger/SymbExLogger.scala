@@ -22,16 +22,18 @@ import viper.silicon.state.BasicChunk
 import viper.silicon.state.Heap
 import viper.silicon.state.Identifier
 import viper.silicon.state.State
+import viper.silicon.state.SimpleIdentifier
 import viper.silicon.state.SuffixedIdentifier
 import viper.silicon.state.terms._
 import viper.silicon.{Config, Map, Stack}
 import viper.silver.ast
-import viper.silver.ast.TranslatedPosition
-import viper.silver.ast.{Exp, Member}
+import viper.silver.ast.{Exp, Member, Positioned, TranslatedPosition}
+import viper.silver.verifier.VerificationError
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.elidable
 import scala.annotation.elidable._
+import scala.annotation.tailrec
 import scala.collection.concurrent.TrieMap
 import scala.collection.immutable
 import scala.collection.mutable
@@ -202,6 +204,68 @@ import scala.util.{Failure, Success, Try}
   * // symbExLog.markReachable(uidBranchPoint)
   */
 
+/** How a front end describes an error record in the JSON log (message and, if known, source position). */
+case class JsonError(message: String, line: Option[Int] = None, column: Option[Int] = None)
+
+/** What a domain function denotes in a front end's encoding of an algebraic datatype (ADT) as a domain, as reported
+  * by [[SymbExLogger.domainFunctionRole]], so that terms applying it can be printed in the front end's syntax.
+  * Clause and field names are source names. */
+sealed trait DomainFunctionRole
+
+object DomainFunctionRole {
+  /** Builds a value of `clause` from the values of its `fields`, in this order: `clause{field: value, ...}`. The
+    * clause's name is the one the member's source uses, e.g. qualified by a package. */
+  case class Constructor(clause: String, fields: Seq[String]) extends DomainFunctionRole
+  /** The value of `field` of a value: `value.field`. */
+  case class Destructor(field: String) extends DomainFunctionRole
+  /** The tag of a value, which identifies the clause that built it. Compared with a [[ClauseTag]], it is the
+    * discriminator `value.isClause`. */
+  case object Tag extends DomainFunctionRole
+  /** The tag of the values that `clause` builds. */
+  case class ClauseTag(clause: String) extends DomainFunctionRole
+  /** The rank of a value, which is larger than the rank of the values of its fields: `len(value)`. */
+  case object Rank extends DomainFunctionRole
+  /** The default (zero) value of the datatype. */
+  case object Default extends DomainFunctionRole
+}
+
+/** What a node of the Viper program has of the variable of the source that it stands for, as reported by
+  * [[SymbExLogger.variableRole]]. */
+sealed trait VariableRole
+
+object VariableRole {
+  /** The value of the variable: the node is printed as the variable, `x`. */
+  case object Value extends VariableRole
+  /** The address of the variable, whose value is in the heap, in a field that is a
+    * [[SymbExLogger.isPointerTarget pointer target]]: the node is printed as `&x`, and that field of it as `x`. */
+  case object Address extends VariableRole
+}
+
+/** How the source applies a predicate or a function: by its name, and with its first argument written before the
+  * name if that is its receiver ([[SymbExLogger.hasReceiver]]). */
+private[logger] case class SourceMember(name: String, hasReceiver: Boolean)
+
+/** The logged statements of a member as [[MemberSymbExLogger.annotateSource]] arranges them: in the order and with
+  * the branching of the symbolic execution. */
+private[logger] object SourceAnnotation {
+  sealed trait Node
+
+  /** A logged statement that ends at `line`: `record` is its state, or the state after the last of several
+    * consecutive ones that end at the line. `previousPCs` are the path conditions of the logged statement that was
+    * executed before it (before the first of them). */
+  case class Visit(line: Int, record: AfterExecuteRecord, previousPCs: InsertionOrderedSet[Term]) extends Node
+
+  /** A point at which the symbolic execution branched, with the logged statements of each branch, of which at least
+    * one has some. `condition` holds in the first of two branches and does not hold in the second; without it, the
+    * branches follow the edges that leave a block of the control flow graph. */
+  case class Fork(condition: Option[Term], branches: Vector[Seq[Node]]) extends Node
+
+  /** A part of a comment. Unless it `isAtomic`, it needs parentheses as a part of a larger one. */
+  case class Rendering(text: String, isAtomic: Boolean) {
+    def embedded: String = if (isAtomic) text else "(" + text + ")"
+  }
+}
+
 case object SymbExLogger {
   def ofConfig(config: Config): SymbExLogger[_ <: MemberSymbExLogger] = {
     if (config.ideModeAdvanced())
@@ -235,6 +299,31 @@ case object SymbExLogger {
 
   var sourceNameFinder: Option[ast.Node => Option[String]] = None
 
+  /** Set by a front end that encodes algebraic datatypes as domains: what a domain function declaration denotes
+    * in that encoding, if anything, in the source of the member whose log is printed. Names can depend on that
+    * member, e.g. a constructor of a datatype from another package is qualified as the member's file imports it. */
+  var domainFunctionRole: Option[(ast.DomainFunc, ast.Member) => Option[DomainFunctionRole]] = None
+
+  /** Set by a front end that does not encode every variable of the source as a local variable with its value:
+    * what a node of the Viper program has of the variable of the source that it stands for and is named after
+    * ([[sourceNameFinder]]), if it stands for one. It is asked about local variables and their declarations, and
+    * about functions and their applications. E.g. Gobra encodes a variable whose address can be taken as a local
+    * variable with its address, and a global variable as a function without arguments. */
+  var variableRole: Option[ast.Node => Option[VariableRole]] = None
+
+  /** Set by a front end that encodes the pointers of the source as references: whether a field of the Viper
+    * program holds, for a pointer, the value that it points to, so that the location `p.field` is `*p` in the
+    * source. Chunks of other fields with a receiver that is not a field of a struct are printed by their encoding,
+    * as `{receiver}#field`, and so are all such chunks if no front end sets this. */
+  var isPointerTarget: Option[ast.Field => Boolean] = None
+
+  /** Set by a front end whose source has predicates and functions with a receiver: whether the predicate or
+    * function that `node` declares or applies (a predicate, a predicate access, a function or a function
+    * application) is one, so that the source applies it as `receiver.name(arguments)`. In the Viper program, the
+    * receiver is its first argument. E.g. Gobra's predicates and pure methods of a type have a receiver. */
+  var hasReceiver: Option[ast.Node => Boolean] = None
+  var isRecordLogged: Option[AfterExecuteRecord => Boolean] = None
+
   def sourceName(node: ast.Node): Option[String] = sourceNameFinder.flatMap(_(node))
 
   def displayName(node: ast.Node, encodedName: String): String =
@@ -253,6 +342,10 @@ case object SymbExLogger {
       case _ => false
     }
   }
+
+  /** Whether a variable of the Viper program with this name is a temporary of Gobra's encoding, which does not
+    * occur in the source program ([[isFreshNameVar]], [[isBigNVar]]). */
+  def isTemporaryName(name: String): Boolean = name.matches("""fn\$\$\d+|N\d+""")
 }
 
 abstract class SymbExLogger[Log <: MemberSymbExLogger]() {
@@ -364,6 +457,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
 
   def openMemberScope(): Unit = {
     registerVariables(member)
+    registerUnnamedResults()
+    registerResultVariables()
     main = member match {
       case m: ast.Method => new MethodRecord(m, pcs)
       case p: ast.Predicate => new PredicateRecord(p, pcs)
@@ -383,6 +478,17 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   @elidable(INFO)
   def openScope(s: DataRecord): Int = {
     s.id = log.freshUid()
+    // the record is formatted with the holders of snapshots on its own path
+    snapsAtRecord(s.id) = (snaps, pathEnd)
+    s match {
+      // the body of the member starts
+      case begin: BeginRecord if begin.value != null && begin.state != null =>
+        ignoreInitialResults(begin.value, begin.state)
+      // a statement was executed
+      case after: AfterExecuteRecord if after.value != null && after.state != null && after.pcs != null =>
+        registerSelfAssignment(after.value, after.state, after.pcs)
+      case _ =>
+    }
     whenOpen { appendDataRecord(s) }
     insert(new OpenScopeRecord(s))
     s.id
@@ -417,12 +523,22 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     val branchingRecord = new BranchingRecord(possibleBranchesCount, condition, conditionExp)
     branchingRecord.id = log.freshUid()
     whenOpen { appendBranchingRecord(branchingRecord) }
+    // every branch starts from the holders of snapshots that are recorded so far
+    snapsAtBranchPoint(branchingRecord.id) = (snaps, pathEnd)
+    pathEnd = new PathEnd
     branchingRecord.id
   }
 
   @elidable(INFO)
   def switchToNextBranch(uidBranchPoint: Int): Unit = {
     whenEnabled { doSwitchToNextBranch(uidBranchPoint) }
+    snapsAtBranchPoint.get(uidBranchPoint).foreach { case (atBranchPoint, _) =>
+      // one branch is over: the next one does not see what it has recorded
+      pathEnd.holders = snaps
+      snapsOfEarlierBranches(uidBranchPoint) = snapsOfEarlierBranches.get(uidBranchPoint).fold(snaps)(snaps ++ _)
+      snaps = atBranchPoint
+      pathEnd = new PathEnd
+    }
   }
 
   /**
@@ -438,6 +554,12 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   @elidable(INFO)
   def endBranchPoint(uidBranchPoint: Int): Unit = {
     whenEnabled { doEndBranchPoint(uidBranchPoint) }
+    snapsAtBranchPoint.remove(uidBranchPoint).foreach { case (_, enclosing) =>
+      pathEnd.holders = snaps
+      // Only branches that are joined are continued after their branch point: by what any of them has recorded.
+      snapsOfEarlierBranches.remove(uidBranchPoint).foreach(earlier => snaps = snaps ++ earlier)
+      pathEnd = enclosing
+    }
   }
 
   /**
@@ -525,22 +647,213 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   // - Method calls must occur in a separate assignment statement
 
   // TrieMaps are thread-safe
-  // Fresh Vars starting with $t are globally unique, but we still need a map of maps to store each scope.
-  // Each scope is a stack of while loops.
-  val snaps: mutable.Map[Stack[Heap], mutable.Map[Term, (BasicChunk, ast.Node)]] =
-    TrieMap[Stack[Heap], mutable.Map[Term, (BasicChunk, ast.Node)]]()
+  // Fresh Vars starting with $t are globally unique
+  /** For each snapshot, the chunk that first held it on a path, and the node after which it did. A snapshot is the
+    * value of what a chunk holds, not the identity of the chunk: different chunks hold the same value on different
+    * paths, e.g. after the same predicate instance is unfolded through different variables. The snapshots are in
+    * the order in which they were recorded, i.e. in which the chunks came to hold them on the path. */
+  type SnapHolders = immutable.VectorMap[Term, (BasicChunk, ast.Node)]
+
+  /** The holders on one path: during the symbolic execution, the path that is being executed (the map is saved and
+    * restored at branch points, which is not thread-safe, like the branches of the log itself); while a record is
+    * formatted, the path of that record up to it. */
+  var snaps: SnapHolders = immutable.VectorMap.empty
+  /** While a record is formatted: the holders that are recorded on its path after it. A path condition can mention
+    * a value before a chunk holds it, e.g. the value of a field in a predicate instance that is unfolded later. */
+  private var laterSnaps: SnapHolders = immutable.VectorMap.empty
+  /** What is recorded when a stretch of a path between two branch events is over; it is set when the stretch ends. */
+  private final class PathEnd { var holders: SnapHolders = immutable.VectorMap.empty }
+  private var pathEnd = new PathEnd
+  /** `snaps` and `pathEnd` when a branch point was inserted: each of its branches starts from these holders. */
+  private val snapsAtBranchPoint = mutable.Map[Int, (SnapHolders, PathEnd)]()
+  /** What the branches of a branch point that are over have recorded (an earlier branch wins). */
+  private val snapsOfEarlierBranches = mutable.Map[Int, SnapHolders]()
+  /** `snaps` and `pathEnd` when a record was logged, by the id of the record. */
+  private val snapsAtRecord = mutable.Map[Int, (SnapHolders, PathEnd)]()
+
+  /** The chunk that first held the snapshot `snap` on the path that is executed or formatted, and the node after
+    * which it did. */
+  private def firstHolder(snap: Term): Option[(BasicChunk, ast.Node)] = snaps.get(snap).orElse(laterSnaps.get(snap))
   val freshTerms: mutable.Map[Term, Term] = TrieMap[Term, Term]()
+  val varAssignedAfterNode: mutable.Map[Term, ast.Node] = TrieMap[Term, ast.Node]()
+  val termsToIgnore: mutable.Set[Term] = mutable.Set[Term]()
+  val auxiliaryAssigns: mutable.Map[Integer, mutable.Set[String]] = TrieMap[Integer, mutable.Set[String]]()
   // Maps function and domain-function App(...) terms to their source nodes.
   val functionApps: mutable.Map[Term, ast.Node] = TrieMap[Term, ast.Node]()
   // Names belong to bindings: several variables may denote the same symbolic term.
   val variableNames: mutable.Map[String, String] = TrieMap[String, String]()
+  // What the results of the member that have no name in the source are called, by their encoded names
+  // (registerUnnamedResults).
+  private val unnamedResults = TrieMap[String, String]()
+  // The encoded names of the variables that have the address of the source variable that they are named after,
+  // and not its value (VariableRole.Address).
+  private val addressVariables = TrieMap[String, Unit]()
   // A dynamic predicate may represent several source predicates. Keep all observed
   // names for an instance so that formatting never picks an arbitrary alias.
-  private val predicateNames = TrieMap[(String, Seq[Term]), TrieMap[String, Unit]]()
+  private val predicateNames = TrieMap[(String, Seq[Term]), TrieMap[SourceMember, Unit]]()
   // while loops are uniquely identified by their invariants, this is needed
   // to find the position of the while loops for displaying the state when
   // entering and leaving the loop.
   val whileLoops: mutable.Map[ast.Exp, ast.Stmt] = TrieMap[ast.Exp, ast.Stmt]()
+
+  /** A result of a call: the call, the values of its arguments, and which of the results of the call it is. */
+  private case class CallResult(call: ast.MethodCall, arguments: Seq[Term], index: Int)
+
+  // The results of calls. Silicon makes up a value for each result of a call, under the name of the callee's result
+  // parameter, which is not a variable of this logger's member.
+  private val callResults = TrieMap[Term, CallResult]()
+  // The names of the results that no variable or field holds (formatUnheldResult): a result keeps its name.
+  private val unheldResultNames = TrieMap[Term, String]()
+
+  def registerCallResult(result: Term, call: ast.MethodCall, arguments: Seq[Term], index: Int): Unit = whenEnabled {
+    callResults.update(result, CallResult(call, arguments, index))
+  }
+
+  /** A copy of a value that leaves the variable of the source that has the value as it is: the value that the
+    * executor made up for the copy, and the path condition that defines it as the value that was copied. */
+  private case class Copy(value: Term, definition: Term)
+
+  // The copies of values that leave their variable of the source as it is, by the value that was copied: of a
+  // parameter into the variable of the body that the source assigns in its place (registerParameterCopy), and of a
+  // variable to itself (registerSelfAssignment). A value can be copied on several paths.
+  private val copies = TrieMap[Term, Vector[Copy]]()
+
+  /** Records that `value` was copied to `copy`, which the path conditions define as `value` from then on. */
+  private def registerCopy(value: Term, copy: Term): Unit =
+    // Without a value of its own, the copy cannot be told from what was copied.
+    if (copy != value) {
+      val recorded = Copy(copy, BuiltinEquals(copy, value))
+      copies.updateWith(value) { known =>
+        Some(known.fold(Vector(recorded))(all => if (all.contains(recorded)) all else all :+ recorded))
+      }
+    }
+
+  /** What the chunk of `field` for `receiver` holds in the heap of `state`, if the heap has one. */
+  private def fieldValue(state: State, field: ast.Field, receiver: Term): Option[Term] =
+    state.h.values.collectFirst {
+      case chunk: BasicChunk
+          if chunk.resourceID == FieldID && chunk.id.name == field.name && chunk.args == Seq(receiver) =>
+        chunk.snap
+    }
+  // The encoded names of the variables of the body that the source assigns in place of the member's results
+  // (registerResultVariables).
+  private val resultVariables = TrieMap[String, Unit]()
+
+  /** Whether the variables with these encoded names are different variables of the Viper program that stand for
+    * the same variable of the source. */
+  private def haveSameSourceName(first: String, second: String): Boolean =
+    first != second && variableNames.get(first).exists(variableNames.get(second).contains)
+
+  /** A front end can encode a parameter of the source as two variables: the parameter of the Viper member, which is
+    * never assigned, and a variable of the body that starts as a copy of it and that the source assigns in its
+    * place. E.g. Gobra encodes `func f(x int)` as `method f(x_V0: Int) { var x_V0_CN0: Int; x_V0_CN0 := x_V0; ... }`,
+    * and copies with `x_V0_CN0.f := x_V0` if the source takes the address of `x` ([[VariableRole.Address]]). Both
+    * variables have the name of the source variable, which stands for what the variable of the body has: the
+    * parameter only has what the source variable had when the body started.
+    *
+    * If `node` is such a copy and `state` the state after it, what the variable of the body got is recorded for the
+    * value of the parameter, which is then printed as that value ([[copyOf]]): like every value, by the name of
+    * the variable as long as the variable has it, and by a name of its own once the variable is assigned
+    * ([[toVarWithPosition]]), which the line of the parameter defines, because the copy has its position. */
+  private def registerParameterCopy(state: State, node: ast.Node): Unit = {
+    def isParameter(variable: ast.LocalVar): Boolean = member match {
+      case method: ast.Method => method.formalArgs.exists(_.name == variable.name)
+      case _ => false
+    }
+    def valueOf(variable: ast.LocalVar): Option[Term] = state.g.values.get(variable).map(_._1)
+    node match {
+      case ast.LocalVarAssign(copy, parameter: ast.LocalVar)
+          if isParameter(parameter) && haveSameSourceName(copy.name, parameter.name) =>
+        for (value <- valueOf(parameter); entryValue <- valueOf(copy)) registerCopy(value, entryValue)
+      case ast.FieldAssign(ast.FieldAccess(copy: ast.LocalVar, field), parameter: ast.LocalVar)
+          if isParameter(parameter) && addressVariables.contains(copy.name) &&
+            haveSameSourceName(copy.name, parameter.name) =>
+        for {
+          value <- valueOf(parameter)
+          address <- valueOf(copy)
+          // what the source variable holds after the copy
+          entryValue <- fieldValue(state, field, address)
+        } registerCopy(value, entryValue)
+      case _ =>
+    }
+  }
+
+  /** An assignment of a variable to itself leaves the variable as it is, but the executor makes up a value for every
+    * variable that it assigns, which the path conditions define as the value of the right-hand side. E.g. Gobra
+    * encodes `return res` for a result with a name as `res_V0_CN1 := res_V0_CN1` before it jumps to the end of the
+    * body, and as `res_V0_CN1.f := res_V0_CN1.f` if the variable is in the heap ([[VariableRole.Address]]).
+    *
+    * If `statement` is such an assignment, and `state` and `pcs` are the state and the path conditions after it, the
+    * value that the variable had is recorded as copied to the value that it has now. It is then printed as that
+    * value ([[copyOf]]), and not as a value that the variable had earlier. */
+  private def registerSelfAssignment(statement: ast.Stmt, state: State, pcs: InsertionOrderedSet[Term]): Unit = {
+    // `assigned` is what the executor made up for this assignment: the path conditions define it as what was read
+    def register(assigned: Term): Unit =
+      pcs.collectFirst { case BuiltinEquals(`assigned`, read) => read }.foreach(registerCopy(_, assigned))
+    statement match {
+      case ast.LocalVarAssign(variable, read: ast.LocalVar) if read.name == variable.name =>
+        state.g.values.get(variable).foreach { case (assigned, _) => register(assigned) }
+      case ast.FieldAssign(ast.FieldAccess(variable: ast.LocalVar, field), ast.FieldAccess(read: ast.LocalVar, readField))
+          if read.name == variable.name && readField.name == field.name =>
+        for ((address, _) <- state.g.values.get(variable); assigned <- fieldValue(state, field, address))
+          register(assigned)
+      case _ =>
+    }
+  }
+
+  /** If `term` is a value that was copied in a way that leaves its variable of the source as it is ([[copies]]):
+    * the value that this variable got, through further such copies. Only in a state after the copy, i.e. one whose
+    * path conditions `pcs` define that value: before it, only what was copied has the value of the source variable.
+    *
+    * What was copied is printed as this value, so that the name of the source variable always stands for the value
+    * that the last copy made up: a parameter of the member is printed as what the variable of the body has that
+    * the source assigns in its place, and a variable that is assigned to itself has one value before and after. */
+  private def copyOf(term: Term, pcs: InsertionOrderedSet[Term]): Option[Term] = {
+    def next(value: Term): Option[Term] =
+      copies.get(value).flatMap(_.collectFirst { case Copy(copy, definition) if pcs.contains(definition) => copy })
+    @tailrec
+    def last(value: Term): Term = next(value) match {
+      case Some(copy) => last(copy)
+      case None => value
+    }
+    if (copies.isEmpty) None else next(term).map(last)
+  }
+
+  /** A front end can encode a result of the source as two variables as well: the result of the Viper member, and a
+    * variable of the body that the source assigns in its place and from which the result is assigned where the body
+    * returns. E.g. Gobra ends the body of `func f() (res int)` with `res_V0 := res_V0_CN1`, and with
+    * `res_V0 := res_V0_CN1.f` if the source takes the address of `res`. These variables of the body are registered
+    * here ([[resultVariables]]). */
+  private def registerResultVariables(): Unit = member match {
+    case method: ast.Method =>
+      val results = method.formalReturns.map(_.name).toSet
+      def register(result: ast.LocalVar, copy: ast.LocalVar): Unit =
+        if (results(result.name) && haveSameSourceName(copy.name, result.name)) resultVariables.update(copy.name, ())
+      method.body.foreach(_.visit {
+        case ast.LocalVarAssign(result, copy: ast.LocalVar) => register(result, copy)
+        case ast.LocalVarAssign(result, ast.FieldAccess(copy: ast.LocalVar, _)) => register(result, copy)
+      })
+    case _ =>
+  }
+
+  /** What the results of the member have when its body starts, in `state`, is ignored like what a variable has when
+    * it is declared ([[ignoreTerm]]): the body has not assigned them. A front end may give them a value all the
+    * same, as Gobra does with the zero value of their type, which is then the value of no variable of the source if
+    * the source assigns a variable of the body in place of the result ([[registerResultVariables]]). */
+  private def ignoreInitialResults(method: ast.Method, state: State): Unit =
+    method.formalReturns.foreach { result =>
+      state.g.values.get(result.localVar).foreach { case (value, _) => termsToIgnore += value }
+    }
+
+  def ignoreTerm(term: Term): Unit = term match {
+    // What a variable has when it is declared is ignored, because its first assignment replaces it. A variable
+    // with the address of a source variable is never assigned: it has that address from its declaration on.
+    case Var(SuffixedIdentifier(prefix, _, _), _, _) if addressVariables.contains(prefix.name) =>
+    // What a variable has that the source assigns in place of a result is what the result has in the source until
+    // its first assignment, e.g. the zero value of a named result in Go.
+    case Var(SuffixedIdentifier(prefix, _, _), _, _) if resultVariables.contains(prefix.name) =>
+    case _ => termsToIgnore += term
+  }
 
   def registerVariable(node: ast.Node): Unit = whenEnabled {
     val encodedName = node match {
@@ -556,10 +869,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       finder <- SymbExLogger.sourceNameFinder
       sourceName <- finder(node)
     } variableNames.update(encodedName, sourceName)
+    if (SymbExLogger.variableRole.flatMap(_(node)).contains(VariableRole.Address)) {
+      addressVariables.update(encodedName, ())
+    }
   }
 
   def registerVariables(node: ast.Node): Unit = whenEnabled {
-    if (SymbExLogger.sourceNameFinder.nonEmpty) {
+    if (SymbExLogger.sourceNameFinder.nonEmpty || SymbExLogger.variableRole.nonEmpty) {
       node.visit {
         case decl: ast.LocalVarDecl => registerVariable(decl)
         case local: ast.AbstractLocalVar => registerVariable(local)
@@ -568,34 +884,169 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   }
 
   def variableName(encodedName: String): String =
-    variableNames.getOrElse(encodedName, encodedName)
+    variableNames.get(encodedName).orElse(unnamedResults.get(encodedName)).getOrElse(encodedName)
 
-  def registerPredicateAccess(access: ast.PredicateAccess, args: Seq[Term]): Unit = whenEnabled {
-    SymbExLogger.sourceName(access).foreach { name =>
-      predicateNames.getOrElseUpdate((access.predicateName, args), TrieMap.empty[String, Unit])
-        .update(name, ())
+  /** A result that the source does not name is not a variable of the source: e.g. Gobra encodes the result of
+    * `func f() int` as the result `P0_PO0` of the Viper method, which a `return` assigns. It is called `result`, as
+    * specification languages call the result of a function, or `result0`, `result1`, ... by its index if there are
+    * several results. */
+  private def unnamedResultName(index: Int, results: Int): String =
+    if (results == 1) "result" else "result" + index
+
+  /** Gives the results of the member that have no name in the source a name ([[unnamedResultName]]), if a front
+    * end names the variables of the source at all. `_` is appended to a name that a variable of the member has in
+    * the source, so that it is the name of the result alone. */
+  private def registerUnnamedResults(): Unit = member match {
+    case method: ast.Method if SymbExLogger.sourceNameFinder.nonEmpty =>
+      val sourceNames = variableNames.values.toSet
+      method.formalReturns.zipWithIndex.foreach { case (result, index) =>
+        if (!variableNames.contains(result.name)) {
+          val name = Iterator.iterate(unnamedResultName(index, method.formalReturns.size))(_ + "_")
+            .find(!sourceNames(_)).get
+          unnamedResults.update(result.name, name)
+        }
+      }
+    case _ =>
+  }
+
+  /** What the result parameter with the given encoded name is called, of which the call `call` returns the result
+    * with the given index: its name in the source, or what a result without one is called. */
+  private def calleeResultName(encodedName: String, call: ast.MethodCall, index: Int): String =
+    variableNames.getOrElse(encodedName,
+      if (SymbExLogger.sourceNameFinder.isEmpty) encodedName else unnamedResultName(index, call.targets.size))
+
+  /** What the variable with the given encoded name has, as an expression of the source: the value of the source
+    * variable that it is named after, `x`, or its address, `&x` ([[VariableRole.Address]]). */
+  private def variableExpression(encodedName: String): String =
+    if (addressVariables.contains(encodedName)) addressOf(variableName(encodedName)) else variableName(encodedName)
+
+  /** A pointer to the location that is printed as `location`. */
+  private def addressOf(location: String): String = "&" + location
+
+  /** The location that the pointer printed as `pointer` points to: `x` for `&x`, and `*p` otherwise. What
+    * [[formatTerm]] prints for a pointer is an operand of `*`: a name, a selector, a call, a dereference, or an
+    * expression in parentheses. */
+  private def targetOf(pointer: String): String =
+    if (pointer.startsWith("&")) pointer.substring(1) else "*" + pointer
+
+  /** A pointer to the location that is printed as `location`, as short as it can be written: `p` for `*p`, and
+    * `&location` otherwise. A location only starts with `*` if it is the target of the pointer that follows
+    * ([[targetOf]]): a field that is selected from such a target has it in parentheses ([[selectedFrom]]). */
+  private def pointerTo(location: String): String =
+    if (location.startsWith("*")) location.substring(1) else addressOf(location)
+
+  /** What is printed as `operand`, as the operand of a selector, i.e. what a field or a member with a receiver is
+    * selected from. For a pointer, this is the struct that it points to: `x` for `&x`, and the pointer itself
+    * otherwise, because a field of `*p` is selected as `p.f`, and a member of a pointer from what the pointer points
+    * to if that has an address. A selector binds tighter than a unary operator, so an operand that starts with one
+    * is put in parentheses: `(*q).f`. */
+  private def selectedFrom(operand: String): String =
+    if (operand.startsWith("&")) operand.substring(1)
+    else if (operand.headOption.exists("*-+!^".contains(_))) "(" + operand + ")"
+    else operand
+
+  /** How the source applies the predicate or function that `node` declares or applies, if it has a name there. */
+  private def sourceMember(node: ast.Node): Option[SourceMember] =
+    SymbExLogger.sourceName(node).map(SourceMember(_, SymbExLogger.hasReceiver.exists(_(node))))
+
+  /** `member` applied to `arguments` as in the source: `name(arguments)`, or `receiver.name(arguments)` if the
+    * first argument is the receiver. */
+  private def formatApplication(member: SourceMember, arguments: Seq[Term], state: State, pcs: InsertionOrderedSet[Term])
+                               : String = arguments match {
+    case receiver +: others if member.hasReceiver =>
+      selectedFrom(formatTerm(receiver, state, pcs)) + "." + member.name +
+        others.map(formatTerm(_, state, pcs)).mkString("(", ", ", ")")
+    case _ => member.name + arguments.map(formatTerm(_, state, pcs)).mkString("(", ", ", ")")
+  }
+
+  /** A value of the source in a value of an interface type. Gobra encodes it as the pair of the value, in a box,
+    * and the type of the value: `tuple2(box_Poly(value), type)` (InterfaceEncoding: R[ toInterface(e: T) ] ->
+    * tuple2([e], TYPE(T))). The source has no syntax for the pair: it converts the value to the interface type
+    * where one is expected, so the pair is printed as the value. E.g. the receiver of a predicate that implements a
+    * predicate of an interface is such a pair, because the two are one predicate in the encoding.
+    *
+    * Matches the box, the value and the type. */
+  private object InterfaceValue {
+    def unapply(term: Term): Option[(Term, Term, Term)] = term match {
+      case App(DomainFun(pair, _, _), Seq(boxed @ App(DomainFun(box, _, _), Seq(value)), dynamicType))
+          if pair.name.startsWith("tuple2[") && box.name.startsWith("box_Poly[") =>
+        Some((boxed, value, dynamicType))
+      case _ => None
     }
   }
 
-  private def predicateName(chunk: BasicChunk, state: State): String = {
-    val names = predicateNames.get((chunk.id.name, chunk.args)).map(_.keySet.toSet)
-    names.filter(_.size == 1).map(_.head)
-      .orElse(state.program.findPredicateOptionally(chunk.id.name).flatMap(SymbExLogger.sourceName))
-      .getOrElse(chunk.id.name)
+  /** An application of a domain function by its encoded name, e.g. to show both parts of an [[InterfaceValue]]. */
+  private def formatEncodedApplication(term: Term, state: State, pcs: InsertionOrderedSet[Term]): String = term match {
+    case App(function, args) => function.id.name + args.map(formatTerm(_, state, pcs)).mkString("(", ", ", ")")
+    case _ => formatTerm(term, state, pcs)
   }
 
-  def snapsFor(state: State): mutable.Map[Term, (BasicChunk, ast.Node)] =
-    snaps(state.invariantContexts)
+  /** The operands of a comparison. Two interface values that hold values of different types are different, also
+    * if the values are printed alike: they keep their encoding, which shows the types. */
+  private def formatCompared(p0: Term, p1: Term, state: State, pcs: InsertionOrderedSet[Term]): (String, String) =
+    (p0, p1) match {
+      case (InterfaceValue(_, _, type0), InterfaceValue(_, _, type1)) if type0 != type1 =>
+        (formatEncodedApplication(p0, state, pcs), formatEncodedApplication(p1, state, pcs))
+      case _ => (formatTerm(p0, state, pcs), formatTerm(p1, state, pcs))
+    }
 
-  def formatPosition(node: ast.Node): String = {
+  def registerPredicateAccess(access: ast.PredicateAccess, args: Seq[Term]): Unit = whenEnabled {
+    sourceMember(access).foreach { member =>
+      predicateNames.getOrElseUpdate((access.predicateName, args), TrieMap.empty[SourceMember, Unit])
+        .update(member, ())
+    }
+  }
+
+  /** How the source applies the predicate of `chunk`: as the accesses of this instance do, if they agree, and
+    * otherwise as its declaration says. A predicate without a name in the source keeps its encoded name. */
+  private def predicateMember(chunk: BasicChunk, state: State): SourceMember = {
+    val accessed = predicateNames.get((chunk.id.name, chunk.args)).map(_.keySet.toSet)
+    accessed.filter(_.size == 1).map(_.head)
+      .orElse(state.program.findPredicateOptionally(chunk.id.name).flatMap(sourceMember))
+      .getOrElse(SourceMember(chunk.id.name, hasReceiver = false))
+  }
+
+  def toVarWithPosition(originalExpr: String, node: ast.Node): String =
+    nameAtPosition(originalExpr, node)(_ + " = " + originalExpr)
+
+  /** A name for a value: `text` as an identifier, with the position of `node`. What `definition` gives for the name
+    * is recorded as a statement for the line of `node`: it defines the name. */
+  private def nameAtPosition(text: String, node: ast.Node)(definition: String => String): String = {
+    val sanitizedName = text.replaceAll("""[^\p{L}\p{Nd}_]|^\p{Nd}""", "と")
     val pos = node.asInstanceOf[ast.Positioned].pos
     pos match {
       case translatedPos: TranslatedPosition =>
-        " at " + translatedPos.line.toString + "." + translatedPos.column.toString
+        val newName = sanitizedName + "_" + translatedPos.line.toString + "_" + translatedPos.column.toString
+        // a line has no statements until a name is first defined at it; they are kept in the order they were added
+        auxiliaryAssigns.getOrElseUpdate(translatedPos.line, mutable.LinkedHashSet[String]()) += definition(newName)
+        newName
       case _ =>
-        ""
+        sanitizedName
     }
   }
+
+  /** The result of a call that no variable or field holds, e.g. of the call in `g(f(x))`: it has a name after the
+    * call, which the line of the call defines as the result, `name = f(x)`. A call with several results has a name
+    * for each of them, after the call and the callee's result parameter ([[calleeResultName]]; `resultParameter` is
+    * its encoded name), and the definition has `_` for the other results: `_, name = f(x)`. A result keeps the name
+    * that it first got, also when the arguments of the call are printed in another way later. None if `result` is
+    * not the result of a call, or of a callee without a name in the source. */
+  private def formatUnheldResult(result: Term, resultParameter: String, state: State, pcs: InsertionOrderedSet[Term])
+                                : Option[String] =
+    callResults.get(result).flatMap { case CallResult(call, arguments, index) =>
+      unheldResultNames.get(result).orElse {
+        sourceMember(call).map { callee =>
+          val application = formatApplication(callee, arguments, state, pcs)
+          val name =
+            if (call.targets.size <= 1) toVarWithPosition(application, call)
+            else nameAtPosition(application + " " + calleeResultName(resultParameter, call, index), call) { name =>
+              call.targets.indices.map(i => if (i == index) name else "_").mkString(", ") + " = " + application
+            }
+          unheldResultNames.update(result, name)
+          name
+        }
+      }
+    }
 
   def formatQVar(v: Var): String =
     v match {
@@ -603,125 +1054,376 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case _ => variableName(v.id.name) + " " + v.sort.toString
     }
 
-  def formatTerm(term: Term, state: State): String =
+  /** Gobra's encoding assigns through temporary variables that do not occur in the source program
+    * ([[SymbExLogger.isFreshNameVar]], [[SymbExLogger.isBigNVar]]), e.g. `N0 := fn$$0; p := N0`, and every
+    * assignment adds an equality between its two variables to the path conditions.
+    *
+    * The result of a call is such a temporary as well ([[registerCallResult]]): it has the name of the callee's
+    * result parameter, and the call assigns it to a temporary or a variable of the caller, e.g. `N0 := f(); r := N0`
+    * for `r := f()`.
+    *
+    * If `term` is such a temporary and equalities in `pcs` equate it with a variable that is not one, directly or
+    * through further temporaries, that variable is returned. Among several, one that `state` still holds, as the
+    * value of a variable in the store or of a field in the heap, is preferred, because it is printed by its plain
+    * name; otherwise the first in the order of `pcs` is taken.
+    */
+  private def variableEqualToTemporary(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[Var] =
+    if (isTemporary(term)) {
+      val (variables, _) = equalToTemporary(term, pcs)
+      variables.find(v => state.g.termExists(v) || state.h.chunkWithSnapExists(v)).orElse(variables.headOption)
+    } else {
+      None
+    }
+
+  /** The result of a call that `term` is, or that equalities in `pcs` equate the temporary `term` with, directly
+    * or through further temporaries: e.g. the temporary that the encoding assigns a result to which the source
+    * discards (`_ = f()`). */
+  private def resultEqualToTemporary(term: Term, pcs: InsertionOrderedSet[Term]): Option[Var] =
+    if (isTemporary(term)) {
+      val (_, temporaries) = equalToTemporary(term, pcs)
+      temporaries.collectFirst { case result: Var if callResults.contains(result) => result }
+    } else {
+      None
+    }
+
+  private def isTemporary(t: Term): Boolean =
+    SymbExLogger.isFreshNameVar(t) || SymbExLogger.isBigNVar(t) || callResults.contains(t)
+
+  /** What top-level equalities in `pcs` equate the temporary `term` with, directly or through further temporaries:
+    * the variables that are not temporaries, and the temporaries, of which `term` is the first. Both are in the
+    * order in which the equalities are found. */
+  private def equalToTemporary(term: Term, pcs: InsertionOrderedSet[Term]): (Vector[Var], Vector[Term]) = {
+    // Variables not yet `seen` that an equality in `pcs` equates with one of `temporaries`, in the order of `pcs`.
+    def equalTo(temporaries: Set[Term], seen: Set[Term]): Vector[Var] =
+      pcs.iterator.collect {
+        case BuiltinEquals(v: Var, t: Var) if temporaries(t) && !seen(v) => v
+        case BuiltinEquals(t: Var, v: Var) if temporaries(t) && !seen(v) => v
+      }.toVector.distinct
+
+    @tailrec
+    def search(temporaries: Set[Term], seen: Set[Term], found: Vector[Var], visited: Vector[Term])
+              : (Vector[Var], Vector[Term]) =
+      if (temporaries.isEmpty) (found, visited)
+      else {
+        val (furtherTemporaries, others) = equalTo(temporaries, seen).partition(isTemporary)
+        search(furtherTemporaries.toSet[Term], seen ++ furtherTemporaries ++ others, found ++ others,
+          visited ++ furtherTemporaries)
+      }
+
+    search(Set(term), Set(term), Vector.empty, Vector(term))
+  }
+
+  /** The snapshots that `snapshot` combines, without the conversions between sorts. A function is applied to the
+    * snapshot of its precondition: the combination of what the resources of the precondition hold in the heap in
+    * which it is applied. A pure condition contributes the unit. */
+  private def snapshotParts(snapshot: Term): Seq[Term] = snapshot match {
+    case Combine(first, second) => snapshotParts(first) ++ snapshotParts(second)
+    case SortWrapper(wrapped, _) => snapshotParts(wrapped)
+    case Unit => Seq.empty
+    case part => Seq(part)
+  }
+
+  /** Whether `part` is one of `snapshots` or a part of one of them (`First`, `Second`), e.g. what a resource in the
+    * body of a predicate holds while a chunk holds the snapshot of the predicate instance. */
+  @tailrec
+  private def isPartOf(part: Term, snapshots: Term => Boolean): Boolean =
+    if (snapshots(part)) true
+    else part match {
+      case First(whole) => isPartOf(whole, snapshots)
+      case Second(whole) => isPartOf(whole, snapshots)
+      case _ => false
+    }
+
+  /** A function whose precondition has resources depends on the heap: its application to the same arguments is a
+    * different value in a heap in which those resources hold other values, and it is applied to their snapshot.
+    *
+    * If `snapshot` is not what the heap of `state` holds, the application is the value of the function in an
+    * earlier heap of the path: this is the node after which that heap first held all of `snapshot`, i.e. the last
+    * of the nodes after which chunks first held its parts. None if the heap of `state` holds every part, and also
+    * if no part is known to have been replaced: a part that no chunk of this logger's maps ever held, e.g. of a
+    * quantified resource, says nothing about the heap. */
+  private def earlierHeap(snapshot: Term, state: State): Option[ast.Node] = {
+    val parts = snapshotParts(snapshot)
+    val held = state.h.values.iterator.collect { case chunk: BasicChunk => snapshotParts(chunk.snap) }.flatten.toSet
+    val replaced = parts.filterNot(isPartOf(_, held))
+    if (replaced.isEmpty) None
+    else {
+      // what chunks came to hold on the path, in that order: up to the state that is printed, and after it
+      val holders = (snaps.iterator ++ laterSnaps.iterator.filterNot { case (snap, _) => snaps.contains(snap) })
+        .map { case (snap, (_, node)) => (snapshotParts(snap).toSet, node) }.zipWithIndex.toVector
+      def firstHeld(part: Term): Option[(Int, ast.Node)] =
+        holders.collectFirst { case ((snapshots, node), time) if isPartOf(part, snapshots) => (time, node) }
+      if (replaced.forall(firstHeld(_).isEmpty)) None
+      else parts.flatMap(firstHeld).maxByOption(_._1).map(_._2)
+    }
+  }
+
+  /** Whether two chunks are for the same field location or predicate instance; their permission amounts and
+    * snapshots may differ. */
+  private def isSameLocation(c1: BasicChunk, c2: BasicChunk): Boolean =
+    c1.resourceID == c2.resourceID && c1.id == c2.id && c1.args == c2.args
+
+  /** The chunk that holds the snapshot `snap` in the heap of `state`, if any. If several do, as can happen in a
+    * state that joins branches, the one that is recorded for the snapshot is preferred. */
+  private def chunkWithSnap(snap: Term, state: State): Option[BasicChunk] = {
+    val holders = state.h.values.collect { case chunk: BasicChunk if chunk.snap == snap => chunk }.toSeq
+    val recorded = snaps.get(snap).map(_._1)
+    holders.find(holder => recorded.exists(isSameLocation(_, holder))).orElse(holders.headOption)
+  }
+
+  /** A snapshot, i.e. the value that a field or a predicate instance holds. It is printed as the chunk that holds
+    * it in the heap of `state`, which is the chunk of the path that `state` is on. If no chunk of the heap holds
+    * it, it gets a name for the value of the chunk that first held it on this path. `neverHeld` is the result if
+    * no chunk holds it on this path at all. */
+  private def formatHeldValue(term: Term, state: State, pcs: InsertionOrderedSet[Term])(neverHeld: => String): String =
+    chunkWithSnap(term, state) match {
+      case Some(holder) =>
+        // permission for said field of struct exists in heap,
+        // refer to it by name
+        formatBasicChunk(holder, state, pcs)
+      case None => firstHolder(term) match {
+        case Some((chunk, node)) =>
+          // permission for said field of struct does not exist in heap,
+          // it was a previous one, append position
+          toVarWithPosition(formatBasicChunk(chunk, state, pcs), node)
+        case None => neverHeld
+      }
+    }
+
+  /** A snapshot that no chunk holds on the path that is formatted cannot be printed. */
+  private def notHeld(snap: Term): Nothing = throw new NoSuchElementException("no chunk holds the value " + snap)
+
+  def formatTerm(term: Term, state: State, pcs: InsertionOrderedSet[Term]): String =
     term match {
+      case _ if copyOf(term, pcs).isDefined =>
+        // A value that was copied in a way that leaves its variable of the source as it is: a parameter into the
+        // variable of the body that the source assigns in its place, or a variable to itself. It is the value
+        // that the variable got.
+        formatTerm(copyOf(term, pcs).get, state, pcs)
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" =>
         // field of a struct, opaque snappy that came from the precondition
-        val (chunk, node) = snapsFor(state)(term)
-        formatBasicChunk(chunk, state) + formatPosition(node)
+        formatHeldValue(term, state, pcs)(notHeld(term))
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name.contains("$") && !prefix.name.startsWith("fn$$") =>
         // field of a struct if it has been re-assigned
-        if (freshTerms.contains(term) && snapsFor(state).contains(term)) {
-          val (chunk, node) = snapsFor(state)(term)
-          if (state.h.chunkWithSnapExists(term)) {
-            // permission for said field of struct exists in heap,
-            // refer to it by name
-            formatBasicChunk(chunk, state)
-          } else {
-            // permission for said field of struct does not exist in heap,
-            // it was a previous one, append position
-            formatBasicChunk(chunk, state) + formatPosition(node)
-          }
-        } else {
+        formatHeldValue(term, state, pcs) {
           // this should never happen but keep it just in case
           "\uD83D\uDC09" + term.toString + "\uD83D\uDC09" // HIC SUNT DRACONES
         }
       case Var(SuffixedIdentifier(prefix, _, _), _, _) =>
         // variable access
-        if (freshTerms.contains(term)) {
-          // variable has been assigned to
-          if (!SymbExLogger.isBigNVar(term) && !SymbExLogger.isFreshNameVar(term) && state.g.termExists(term)) {
-            // the variable referred to is the latest version in the store,
-            // refer to it by name
-            variableName(prefix.name)
-          } else {
-            // the variable referred to is not the latest version, retrieve
-            // its definition
-            formatTerm(freshTerms(term), state)
+        val nameOfEqualVariable =
+          variableEqualToTemporary(term, state, pcs).flatMap(v => Try(formatTerm(v, state, pcs)).toOption)
+        // A call can bind a variable of the member to its result without an assignment, as the calls do that the
+        // encoding generates in the proof that a method implements a method of an interface.
+        lazy val nameOfCallTarget = Option.when(callResults.contains(term))(term).flatMap { result =>
+          state.g.values.collectFirst {
+            case (target, (value, _)) if value == result && !SymbExLogger.isTemporaryName(target.name) =>
+              variableExpression(target.name)
           }
+        }
+        lazy val nameOfUnheldResult = resultEqualToTemporary(term, pcs).flatMap {
+          case result @ Var(SuffixedIdentifier(resultParameter, _, _), _, _) =>
+            formatUnheldResult(result, resultParameter.name, state, pcs)
+          case _ => None
+        }
+        if (nameOfEqualVariable.isDefined) {
+          // the variable referred to is a temporary of Gobra's encoding that the
+          // path conditions equate with a variable that is not one (and that can
+          // be printed), refer to that variable instead
+          nameOfEqualVariable.get
+        } else if (nameOfCallTarget.isDefined) {
+          nameOfCallTarget.get
+        } else if (nameOfUnheldResult.isDefined) {
+          // the result of a call that no variable or field holds, or a temporary that is equal to it: the
+          // callee's name for it is not a name of the member that is logged
+          nameOfUnheldResult.get
+        } else if (state.g.termExists(term)) {
+          // the variable referred to is the latest version in the store,
+          // refer to it by name (`&name` if it has the address of the source variable)
+          variableExpression(prefix.name)
         } else {
-          // variable has not been assigned to yet
-          if (state.g.termExists(term)) {
-            // the variable referred to is the latest version in the store,
-            // refer to it by name
-            variableName(prefix.name)
+          if (varAssignedAfterNode.contains(term)) {
+            toVarWithPosition(variableExpression(prefix.name), varAssignedAfterNode(term))
           } else {
-            // the variable referred to is not the latest version, retrieve
-            // its definition
-            if (state.invariantContexts.nonEmpty) { // in a loop, value before entering loop
-              "in(" + variableName(prefix.name) + ")"
-            } else { // outside of loop
-              "old(" + variableName(prefix.name) + ")"
-            }
+            "old(" + variableExpression(prefix.name) + ")" // TODO: find better notation
           }
         }
       case v: Var => variableName(v.id.name)
       case SortWrapper(_, _) =>
         // field of a struct, SortWrapper wraps First and Second snapshots
-        val (chunk, node) = snapsFor(state)(term)
-        formatBasicChunk(chunk, state) + formatPosition(node)
+        formatHeldValue(term, state, pcs)(notHeld(term))
       case Unit => "UNIT"
       case Null => "null"
       case True => "true"
       case False => "false"
       case IntLiteral(n) => n.toString
+      case App(HeapDepFun(id, _, _), _)
+          if isSharedStructDefault(functionApps.get(term).collect { case call: ast.FuncApp => call.funcname }.getOrElse(id.name)) =>
+        // Gobra encodes `nil` of a pointer to a struct as the default value of the shared struct.
+        "nil"
       case App(HeapDepFun(id, argSorts, resultSort), args) =>
         val source = functionApps.get(term)
         // Opaque calls may use a limited backend symbol. The recorded application
         // still identifies the original declaration without parsing that symbol.
         val declarationName = source.collect { case call: ast.FuncApp => call.funcname }.getOrElse(id.name)
-        val name = source.flatMap(SymbExLogger.sourceName)
-          .orElse(state.program.findFunctionOptionally(declarationName).flatMap(SymbExLogger.sourceName))
-          .getOrElse(id.name)
-        name + "(" + args.drop(1).map(formatTerm(_, state)).mkString(", ") + ")" + source.map(formatPosition).getOrElse("")
+        val declaration = state.program.findFunctionOptionally(declarationName)
+        val member = source.flatMap(sourceMember).orElse(declaration.flatMap(sourceMember))
+        // A front end can encode a variable of the source as a function, e.g. Gobra a global variable: an
+        // application of it is the variable or its address, and not a call.
+        val role = SymbExLogger.variableRole.flatMap { roleOf =>
+          source.flatMap(roleOf).orElse(declaration.flatMap(roleOf))
+        }
+        (role, member) match {
+          case (Some(VariableRole.Value), Some(variable)) => variable.name
+          case (Some(VariableRole.Address), Some(variable)) => addressOf(variable.name)
+          case _ =>
+            // the first argument is the snapshot of the function's precondition
+            val application =
+              formatApplication(member.getOrElse(SourceMember(id.name, hasReceiver = false)), args.drop(1), state, pcs)
+            // A variable that a quantifier binds has no value outside of the quantifier, so an application to it
+            // cannot be given a name there.
+            val hasBoundVariable = args.exists(_.existsDefined { case Var(_: SimpleIdentifier, _, _) => })
+            args.headOption.filterNot(_ => hasBoundVariable).flatMap(earlierHeap(_, state)) match {
+              // The function is applied in an earlier heap, in which it can have another value than in the heap
+              // of `state`: like an earlier value of a variable or a field, it gets a name of its own.
+              case Some(node) => toVarWithPosition(application, node)
+              case None => application
+            }
+        }
+      case App(DomainFun(pair, _, _), Seq(Null, App(DomainFun(nilType, _, _), Seq())))
+          if pair.name.startsWith("tuple2[") && nilType.name.startsWith("nil_Types[") =>
+        // Gobra encodes `nil` of an interface type as the pair of no value and the type of nil
+        // (InterfaceEncoding: R[ nil: interface{...} ] -> tuple2(null, nilT)).
+        "nil"
+      case InterfaceValue(_, value, _) =>
+        // a value of the source in a value of an interface type: the source converts it where one is expected
+        formatTerm(value, state, pcs)
+      case App(DomainFun(unbox, _, _), Seq(App(DomainFun(first, _, _), Seq(InterfaceValue(_, value, _)))))
+          if unbox.name.startsWith("unbox_Poly[") && first.name.startsWith("get0of2[") =>
+        // what such an interface value holds, e.g. the receiver in the body of an unfolded predicate
+        formatTerm(value, state, pcs)
+      case App(DomainFun(part, _, _), Seq(InterfaceValue(boxed, _, _))) if part.name.startsWith("get0of2[") =>
+        formatTerm(boxed, state, pcs)
+      case App(DomainFun(part, _, _), Seq(InterfaceValue(_, _, dynamicType))) if part.name.startsWith("get1of2[") =>
+        formatTerm(dynamicType, state, pcs)
       case App(DomainFun(id, argSorts, resultSort), args) =>
-        formatStructField(term, state).getOrElse {
-          id.name + "(" + args.map(formatTerm(_, state)).mkString(", ") + ")"
+        // the getter of a field of a shared struct is the address of the field: its value is what the heap holds
+        formatStructField(term, state, pcs).map(addressOf).orElse(formatAdtFunction(term, state, pcs)).getOrElse {
+          id.name + "(" + args.map(formatTerm(_, state, pcs)).mkString(", ") + ")"
         }
       case Quantification(Forall, vars, body, trigger, name, isGlobal, weight) =>
-        "forall " + vars.map(formatQVar).mkString(", ") + " :: (" + formatTerm(body, state) + ")"
-      case Plus(p0, p1) => "(" + formatTerm(p0, state) + " + " + formatTerm(p1, state) + ")"
-      case Minus(p0, p1) => "(" + formatTerm(p0, state) + " - " + formatTerm(p1, state) + ")"
-      case Times(p0, p1) => "(" + formatTerm(p0, state) + " * " + formatTerm(p1, state) + ")"
-      case Div(p0, p1) => "(" + formatTerm(p0, state) + " / " + formatTerm(p1, state) + ")"
-      case Mod(p0, p1) => "(" + formatTerm(p0, state) + " % " + formatTerm(p1, state) + ")"
+        // Bound variables are not in the store, so the Var case below would print them like earlier
+        // versions (`old(i)`, or `in(i)` in a loop); rename them to plain identifiers with their source name.
+        val bound = vars.map {
+          case Var(SuffixedIdentifier(prefix, _, _), sort, isWildcard) => Var(SimpleIdentifier(prefix.name), sort, isWildcard)
+          case v => v
+        }
+        "forall " + vars.map(formatQVar).mkString(", ") + " :: (" + formatTerm(body.replace(vars, bound), state, pcs) + ")"
+      case Plus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " + " + formatTerm(p1, state, pcs) + ")"
+      case Minus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " - " + formatTerm(p1, state, pcs) + ")"
+      case Times(p0, p1) => "(" + formatTerm(p0, state, pcs) + " * " + formatTerm(p1, state, pcs) + ")"
+      case Div(p0, p1) => "(" + formatTerm(p0, state, pcs) + " / " + formatTerm(p1, state, pcs) + ")"
+      case Mod(p0, p1) => "(" + formatTerm(p0, state, pcs) + " % " + formatTerm(p1, state, pcs) + ")"
       case Ite(p0, p1, p2) =>
-        "(" + formatTerm(p0, state) + " ? " + formatTerm(p1, state) + " : " + formatTerm(p2, state) + ")"
-      case BuiltinEquals(p0, p1) => "(" + formatTerm(p0, state) + " == " + formatTerm(p1, state) + ")"
-      case CustomEquals(p0, p1) => "(" + formatTerm(p0, state) + " === " + formatTerm(p1, state) + ")"
-      case Less(p0, p1) => "(" + formatTerm(p0, state) + " < " + formatTerm(p1, state) + ")"
-      case AtMost(p0, p1) => "(" + formatTerm(p0, state) + " <= " + formatTerm(p1, state) + ")"
-      case Greater(p0, p1) => "(" + formatTerm(p0, state) + " > " + formatTerm(p1, state) + ")"
-      case AtLeast(p0, p1) => "(" + formatTerm(p0, state) + " >= " + formatTerm(p1, state) + ")"
+        "(" + formatTerm(p0, state, pcs) + " ? " + formatTerm(p1, state, pcs) + " : " + formatTerm(p2, state, pcs) + ")"
+      case equality: BuiltinEquals if adtDiscriminator(equality, state).isDefined =>
+        val (value, clause) = adtDiscriminator(equality, state).get
+        formatTerm(value, state, pcs) + ".is" + clause
+      case Not(equality: BuiltinEquals) if adtDiscriminator(equality, state).isDefined =>
+        "(!" + formatTerm(equality, state, pcs) + ")" // before the != sugar below
+      case BuiltinEquals(p0, p1) =>
+        val (left, right) = formatCompared(p0, p1, state, pcs)
+        "(" + left + " == " + right + ")"
+      case CustomEquals(p0, p1) => "(" + formatTerm(p0, state, pcs) + " === " + formatTerm(p1, state, pcs) + ")"
+      case Less(p0, p1) => "(" + formatTerm(p0, state, pcs) + " < " + formatTerm(p1, state, pcs) + ")"
+      case AtMost(p0, p1) => "(" + formatTerm(p0, state, pcs) + " <= " + formatTerm(p1, state, pcs) + ")"
+      case Greater(p0, p1) => "(" + formatTerm(p0, state, pcs) + " > " + formatTerm(p1, state, pcs) + ")"
+      case AtLeast(p0, p1) => "(" + formatTerm(p0, state, pcs) + " >= " + formatTerm(p1, state, pcs) + ")"
       case Not(BuiltinEquals(p0, p1)) =>
-        "(" + formatTerm(p0, state) + " != " + formatTerm(p1, state) + ")" // syntactic sugar for !=
-      case Not(p) => "(" + "!" + formatTerm(p, state) + ")"
-      case Or(ts) => "(" + ts.map(formatTerm(_, state)).mkString(" || ") + ")"
-      case And(ts) => "(" + ts.map(formatTerm(_, state)).mkString(" && ") + ")"
-      case Implies(p0, p1) => "(" + formatTerm(p0, state) + " ==> " + formatTerm(p1, state) + ")"
+        val (left, right) = formatCompared(p0, p1, state, pcs)
+        "(" + left + " != " + right + ")" // syntactic sugar for !=
+      case Not(p) => "(" + "!" + formatTerm(p, state, pcs) + ")"
+      case Or(ts) => "(" + ts.map(formatTerm(_, state, pcs)).mkString(" || ") + ")"
+      case And(ts) => "(" + ts.map(formatTerm(_, state, pcs)).mkString(" && ") + ")"
+      case Implies(p0, p1) => "(" + formatTerm(p0, state, pcs) + " ==> " + formatTerm(p1, state, pcs) + ")"
       case NoPerm => "0.0"
       case FullPerm => "1.0"
       case FractionPermLiteral(r) => r.numerator.toString + "/" + r.denominator.toString
-      case FractionPerm(n, d) => "(" + formatTerm(n, state) + "/" + formatTerm(d, state) + ")"
-      case PermPlus(p0, p1) => "(" + formatTerm(p0, state) + "+" + formatTerm(p1, state) + ")"
-      case PermMinus(p0, p1) => "(" + formatTerm(p0, state) + "-" + formatTerm(p1, state) + ")"
-      case PermLess(p0, p1) => "(" + formatTerm(p0, state) + "<" + formatTerm(p1, state) + ")"
-      case PermAtMost(p0, p1) => "(" + formatTerm(p0, state) + "<=" + formatTerm(p1, state) + ")"
-      case SeqRanged(p0, p1) => "[" + formatTerm(p0, state) + ".." + formatTerm(p1, state) + "]"
+      case FractionPerm(n, d) => "(" + formatTerm(n, state, pcs) + "/" + formatTerm(d, state, pcs) + ")"
+      case PermPlus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "+" + formatTerm(p1, state, pcs) + ")"
+      case PermMinus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "-" + formatTerm(p1, state, pcs) + ")"
+      case PermLess(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<" + formatTerm(p1, state, pcs) + ")"
+      case PermAtMost(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<=" + formatTerm(p1, state, pcs) + ")"
+      case SeqRanged(p0, p1) => "[" + formatTerm(p0, state, pcs) + ".." + formatTerm(p1, state, pcs) + "]"
       case SeqNil(elementsSort) => "nil"
-      case SeqSingleton(p) => "[" + formatTerm(p, state) + "]"
-      case SeqAppend(p0, p1) => "(" + formatTerm(p0, state) + " ++ " + formatTerm(p1, state) + ")"
-      case SeqDrop(p0, p1) => "(" + formatTerm(p0, state) + ")[" + formatTerm(p1, state) + ":]"
-      case SeqTake(p0, p1) => "(" + formatTerm(p0, state) + ")[:" + formatTerm(p1, state) + "]"
-      case SeqLength(p) => "|" + formatTerm(p, state) + "|"
-      case SeqAt(p0, p1) => "(" + formatTerm(p0, state) + ")[" + formatTerm(p1, state) + "]"
-      case SeqIn(p0, p1) => "(" + formatTerm(p0, state) + " elem " + formatTerm(p1, state) + ")"
+      case SeqSingleton(p) => "[" + formatTerm(p, state, pcs) + "]"
+      case SeqAppend(p0, p1) => "(" + formatTerm(p0, state, pcs) + " ++ " + formatTerm(p1, state, pcs) + ")"
+      case SeqDrop(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + ":]"
+      case SeqTake(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[:" + formatTerm(p1, state, pcs) + "]"
+      case SeqLength(p) => "len(" + formatTerm(p, state, pcs) + ")"
+      case SeqAt(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + "]"
+      case SeqIn(p0, p1) => "(" + formatTerm(p1, state, pcs) + " elem " + formatTerm(p0, state, pcs) + ")"
       case _ => "\uD83E\uDD81" + term.toString + "\uD83E\uDD81" // HIC SUNT LEONES
     }
 
   private val ShStructPattern = """ShStructget(\d+)of(\d+)(.*)""".r
 
-  private def formatStructField(term: Term, state: State): Option[String] = term match {
+  /** What a domain function denotes in a front end's encoding of ADTs ([[SymbExLogger.domainFunctionRole]]), in
+    * the source of this logger's member. Silicon names the symbol of a domain function after its declaration and
+    * its result sort, e.g. `X_tag[Int]`. */
+  private def adtFunctionRole(function: DomainFun, state: State): Option[DomainFunctionRole] =
+    for {
+      roleOf <- SymbExLogger.domainFunctionRole
+      name = function.id.name.stripSuffix(s"[${function.resultSort}]")
+      declaration <- state.program.findDomainFunctionOptionally(name)
+      role <- roleOf(declaration, member)
+    } yield role
+
+  /** The value and the clause of an ADT discriminator `value.isClause`, which is encoded as the comparison of the
+    * value's tag with the clause's tag (in either order). */
+  private def adtDiscriminator(equality: BuiltinEquals, state: State): Option[(Term, String)] = {
+    def discriminator(tag: Term, clauseTag: Term): Option[(Term, String)] = (tag, clauseTag) match {
+      case (App(tagFunction: DomainFun, Seq(value)), App(clauseTagFunction: DomainFun, Seq())) =>
+        (adtFunctionRole(tagFunction, state), adtFunctionRole(clauseTagFunction, state)) match {
+          case (Some(DomainFunctionRole.Tag), Some(DomainFunctionRole.ClauseTag(clause))) => Some((value, clause))
+          case _ => None
+        }
+      case _ => None
+    }
+    discriminator(equality.p0, equality.p1).orElse(discriminator(equality.p1, equality.p0))
+  }
+
+  /** Applications of the domain functions of an ADT encoding in Gobra's syntax: constructor literals, field
+    * accesses and `len`. Discriminators are printed by `formatTerm`, which sees the whole comparison of tags. The
+    * default value and a tag outside such a comparison have no source syntax: they are marked unknown, so that the
+    * JSON log leaves out the terms that mention them. */
+  private def formatAdtFunction(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] = term match {
+    case App(function: DomainFun, args) =>
+      adtFunctionRole(function, state).flatMap { role =>
+        (role, args) match {
+          case (DomainFunctionRole.Constructor(clause, fields), _) =>
+            val values = args.map(formatTerm(_, state, pcs))
+            val elements =
+              if (fields.size == values.size) fields.zip(values).map { case (field, value) => field + ": " + value }
+              else values
+            Some(clause + "{" + elements.mkString(", ") + "}")
+          case (DomainFunctionRole.Destructor(field), Seq(value)) => Some(formatTerm(value, state, pcs) + "." + field)
+          case (DomainFunctionRole.Rank, Seq(value)) => Some("len(" + formatTerm(value, state, pcs) + ")")
+          case (DomainFunctionRole.Tag | DomainFunctionRole.ClauseTag(_) | DomainFunctionRole.Default, _) =>
+            Some("🦁" + term.toString + "🦁") // HIC SUNT LEONES
+          case _ => None
+        }
+      }
+    case _ => None
+  }
+
+  /** Gobra's `shStructDefault_<fields>()` (StructEncoding's default of a shared struct `T@`), which is how Gobra
+    * encodes `nil` of type `*T` for a struct type T (PointerEncoding: [nil: *T°] -> [dflt(T@)]). It takes no
+    * arguments; the `%limited` symbol of opaque calls is matched too. */
+  private def isSharedStructDefault(functionName: String): Boolean =
+    functionName.takeWhile(_ != '%').startsWith("shStructDefault_")
+
+  private def formatStructField(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] = term match {
     case App(DomainFun(id, _, _), Seq(base)) =>
       id.name match {
         case ShStructPattern(index, _, _) =>
@@ -730,13 +1432,42 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
             finder <- SymbExLogger.sourceNameFinder
             name <- finder(node)
           } yield name
-          Some(formatTerm(base, state) + "." + fieldName.getOrElse("#" + index))
+          // `base` is a pointer to the struct
+          Some(selectedFrom(formatTerm(base, state, pcs)) + "." + fieldName.getOrElse("#" + index))
         case _ => None
       }
     case _ => None
   }
 
-  def formatBasicChunk(basicChunk: BasicChunk, state: State): String = {
+  /** The location `pointer.field` as an expression of the source, the target of `pointer`: `x` if `pointer` is the
+    * address of a variable `x`, and `*p` if it is printed as any other pointer `p`. This needs a front end that
+    * reports `field` as the target of pointers ([[SymbExLogger.isPointerTarget]]), and a pointer that the source
+    * can have: a variable, a value that the heap holds or held (e.g. the target of a pointer to a pointer, or a
+    * field of a struct), or the result of a function. A reference that only the encoding has, e.g. the location of
+    * an element of an array, has no target that is printed. */
+  private def formatPointerTarget(pointer: Term, field: String, state: State, pcs: InsertionOrderedSet[Term])
+                                 : Option[String] = {
+    val isTarget = SymbExLogger.isPointerTarget.exists { holdsTarget =>
+      state.program.findFieldOptionally(field).exists(holdsTarget)
+    }
+    val isSourcePointer = pointer match {
+      case _: Var | _: SortWrapper | App(_: HeapDepFun, _) => true
+      case _ => false
+    }
+    // a value that no chunk ever held on this path cannot be printed (see `notHeld`), and so neither can its target
+    if (isTarget && isSourcePointer) Try(formatTerm(pointer, state, pcs)).toOption.map(targetOf) else None
+  }
+
+  /** The location that a chunk of a field is for, as an expression of the source: a field of a struct, or the
+    * target of a pointer ([[formatPointerTarget]]). None if the chunk can only be printed by its encoding. */
+  private def formatFieldLocation(chunk: BasicChunk, state: State, pcs: InsertionOrderedSet[Term]): Option[String] = {
+    val receiver = chunk.args.head
+    formatStructField(receiver, state, pcs).orElse(formatPointerTarget(receiver, chunk.id.name, state, pcs))
+  }
+
+  /** What a chunk is for: the location of a chunk of a field, which in a path condition stands for the value that
+    * the location holds, or the instance of a predicate. */
+  def formatBasicChunk(basicChunk: BasicChunk, state: State, pcs: InsertionOrderedSet[Term]): String = {
     val s = basicChunk.snap match {
       case Unit => " == UNIT"
       case Null => " == null"
@@ -750,45 +1481,70 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     }
     basicChunk.resourceID match {
       case FieldID =>
-        "acc(" + formatStructField(basicChunk.args.head, state).getOrElse {
-          "{" + basicChunk.args.head.toString + "}#" + basicChunk.id.name
-        } + ")"
-        //val fieldAcc = formatTerm(basicChunk.args.head, state) + "." + " "// basicChunk.id.name
-        //fieldAcc + s
+        formatFieldLocation(basicChunk, state, pcs).getOrElse(formatEncodedField(basicChunk))
       case PredicateID =>
-        val argsAsString = basicChunk.args.map(formatTerm(_, state)).mkString(", ")
-        predicateName(basicChunk, state) + "(" + argsAsString + ")" + s
+        formatApplication(predicateMember(basicChunk, state), basicChunk.args, state, pcs) + s
       case _ => ""
     }
   }
 
-  def populateSnaps(chunks: Seq[Chunk], state: State, node: ast.Node): Unit = {
-    if (!snaps.contains(state.invariantContexts)) {
-      // create a new snaps map for a scope we have not seen before
-      snaps += state.invariantContexts -> TrieMap[Term, (BasicChunk, ast.Node)]()
-    }
-    for (chunk <- chunks) {
+  /** A chunk of a field for which the source has no expression, by its encoding. */
+  private def formatEncodedField(chunk: BasicChunk): String = "{" + chunk.args.head.toString + "}#" + chunk.id.name
+
+  /** Whether `chunk` holds what a source variable has when it is declared: the variable is one whose address a
+    * variable of the program has ([[VariableRole.Address]]), and no chunk for it has held a value on this path yet.
+    * The first assignment replaces that value, and like what other variables have when they are declared
+    * ([[ignoreTerm]]), it is ignored: the statements that the encoding declares and assigns the variable with have
+    * the same position, so the two values would get the same name once neither is held any more. As for other
+    * variables, this does not go for a variable that the source assigns in place of a result. */
+  private def holdsDeclaredValue(chunk: BasicChunk): Boolean = chunk.args match {
+    case Seq(Var(SuffixedIdentifier(prefix, _, _), _, _)) if chunk.resourceID == FieldID =>
+      addressVariables.contains(prefix.name) && !resultVariables.contains(prefix.name) &&
+        !snaps.valuesIterator.exists { case (holder, _) => isSameLocation(holder, chunk) }
+    case _ => false
+  }
+
+  def populateSnaps(state: State, node: ast.Node): Unit = {
+    whenEnabled { registerParameterCopy(state, node) }
+    for (chunk <- state.h.values) {
       chunk match {
         case basicChunk: BasicChunk =>
+          def addToSnaps(): Unit = {
+            if (!snaps.contains(basicChunk.snap)) {
+              if (holdsDeclaredValue(basicChunk)) termsToIgnore += basicChunk.snap
+              snaps += basicChunk.snap -> (basicChunk, node)
+            } else {
+              // Two chunks with the same snap may differ in permission amounts. On one path they are the same
+              // otherwise, unless the value passes from one chunk to another: when a predicate instance is folded
+              // again through another variable, or when a predicate is unfolded whose body is a single resource.
+              // The chunk that first held the value on this path stays recorded.
+              val c = snaps(basicChunk.snap)._1
+              if (!(c.resourceID == basicChunk.resourceID && c.id == basicChunk.id && c.args == basicChunk.args)) {
+                // throw new Exception("problem in populateSnaps")
+                System.out.println(c.toString + " != " + basicChunk.toString)
+              }
+            }
+          }
           basicChunk.snap match {
             case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" =>
-              val subMap = snapsFor(state)
-              if (!subMap.contains(basicChunk.snap)) {
-                subMap += basicChunk.snap -> (basicChunk, node)
-              }
+              addToSnaps()
             case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name.contains("$")  =>
-              val subMap = snapsFor(state)
-              if (!subMap.contains(basicChunk.snap)) {
-                subMap += basicChunk.snap -> (basicChunk, node)
-              }
+              addToSnaps()
             case SortWrapper(wrappedTerm, sort) =>
-              val subMap = snapsFor(state)
-              if (!subMap.contains(basicChunk.snap)) {
-                subMap += basicChunk.snap -> (basicChunk, node)
-              }
-            case _ => {}
+              addToSnaps()
+            case _: First | _: Second | _: Combine =>
+              // A part or a combination of snapshots, as a predicate instance holds it. It is not printed as a
+              // value: it only tells in which heap a function is applied (`earlierHeap`). One that passes from a
+              // chunk to another is therefore not reported.
+              if (!snaps.contains(basicChunk.snap)) snaps += basicChunk.snap -> (basicChunk, node)
+            case _ =>
           }
-        case _ => {}
+        case _ =>
+      }
+    }
+    for (term <- state.g.termValues.values) {
+      if (!varAssignedAfterNode.contains(term)) {
+        varAssignedAfterNode += term -> node
       }
     }
   }
@@ -804,52 +1560,34 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     }
   }
 
-  def formatChunks(chunks: Seq[Chunk], state: State): Seq[String] = {
-    chunks.map {
-      case basicChunk: BasicChunk =>
-        formatBasicChunk(basicChunk, state) + "; "
-      case _ => "\u22A5; "
-    }
+  def diffChunks(previousChunks: Seq[Chunk], currentChunks: Seq[Chunk]): (Seq[Chunk], Seq[Chunk]) = {
+    val addedChunks = for (chunk <- currentChunks if !previousChunks.contains(chunk)) yield chunk
+    val removedChunks = for (chunk <- previousChunks if !currentChunks.contains(chunk)) yield chunk
+    (removedChunks, addedChunks)
   }
 
-  /** Exports recorded statements and loop invariants with a translated position and their recorded heap,
-    * as well as end and error records.
-    * Records in nested branches are visited in log order, without merging repeated positions.
-    * Each object has `line`, `column`, and `heap` (formatted chunk strings).
-    * End and error records have null positions and a `kind`; error records also have an `error` message.
-    */
-  def logToJson: JsArray = {
-    def terminalEntry(kind: String, state: State): JsObject = JsObject(
-      "line" -> JsNull,
-      "column" -> JsNull,
-      "heap" -> JsArray(formatChunks(state.h.values.toSeq, state).map(JsString(_)).toVector),
-      "kind" -> JsString(kind))
-
-    def entry(position: ast.Position, state: State): Iterator[JsObject] =
-      position match {
-        case pos: ast.TranslatedPosition =>
-          val heap = formatChunks(state.h.values.toSeq, state)
-          Iterator.single(JsObject(
-            "line" -> JsNumber(pos.line),
-            "column" -> JsNumber(pos.column),
-            "heap" -> JsArray(heap.map(JsString(_)).toVector)))
-        case _ => Iterator.empty
-      }
-
-    def collect(records: Seq[SymbolicRecord]): Iterator[JsObject] = records.iterator.flatMap {
-      case record: ExecuteRecord => entry(record.value.pos, record.state)
-      case record: LoopInRecord => entry(record.value.pos, record.state)
-      case record: LoopOutRecord => entry(record.value.pos, record.state)
-      case record: EndRecord => Iterator.single(terminalEntry(record.toTypeString, record.state))
-      case record: ErrorRecord =>
-        Iterator.single(JsObject(terminalEntry(record.toTypeString, record.state).fields +
-          ("error" -> JsString(record.error.readableMessage))))
-      case branching: BranchingRecord =>
-        branching.getBranches.iterator.flatMap(collect)
-      case _ => Iterator.empty
+  /** The chunks as permissions. The permission to a location is written with a pointer to the location, as in the
+    * source: `acc(&x)` for a variable, `acc(&n.f)` for a field of a struct, and `acc(p)` for the target of the
+    * pointer `p` ([[pointerTo]]). A chunk of a field for which the source has no expression is `acc({receiver}#field)`,
+    * and an instance of a predicate is `P(...)`. Any other amount than a full permission is added: `acc(p, 1/2)`. */
+  def formatChunks(chunks: Seq[Chunk], state: State, pcs: InsertionOrderedSet[Term]): Seq[String] = {
+    chunks.map {
+      case basicChunk: BasicChunk =>
+        val accessed = basicChunk.resourceID match {
+          case FieldID =>
+            formatFieldLocation(basicChunk, state, pcs).map(pointerTo).getOrElse(formatEncodedField(basicChunk))
+          case _ => formatBasicChunk(basicChunk, state, pcs)
+        }
+        if (basicChunk.perm == FullPerm) {
+          basicChunk.resourceID match {
+            case FieldID => "acc(" + accessed + ")"
+            case PredicateID => accessed
+          }
+        } else {
+          "acc(" + accessed + ", " + formatTerm(basicChunk.perm, state, pcs) + ")"
+        }
+      case _ => "\u22A5"
     }
-
-    JsArray(collect(logRecords).toVector)
   }
 
   // special identifier created by Silicon when evaluating let expressions
@@ -859,45 +1597,355 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case _ => false
     }
 
-  def isPCVisible(term: Term, state: State): Boolean =
+  def isPCVisible(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Boolean = {
+    !termsToIgnore(term) && (
     term match {
       case App(app, _) =>
-        !app.id.name.endsWith("%trigger") && !app.id.name.endsWith("%precondition") && !isLetvar(app.id)
+        !app.id.name.endsWith("%trigger") && !app.id.name.endsWith("%precondition") &&
+          !app.id.name.startsWith("joined_unfolding") && !isLetvar(app.id)
       case Combine(_, _) => false
       case First(_) => false
       case Second(_) => false
-      case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" => snapsFor(state).contains(term)
+      case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" => firstHolder(term).isDefined
       case Var(SuffixedIdentifier(prefix, _, _), _, _) => true
-      case SortWrapper(_, _) => snapsFor(state).contains(term)
+      case SortWrapper(_, _) => firstHolder(term).isDefined
       case Null => true
       case True => true
       case False => true
       case IntLiteral(_) => true
-      case Plus(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Minus(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Times(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Div(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Mod(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Ite(p0, p1, p2) => isPCVisible(p0, state) && isPCVisible(p1, state) && isPCVisible(p2, state)
+      case Plus(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Minus(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Times(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Div(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Mod(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Ite(p0, p1, p2) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs) && isPCVisible(p2, state, pcs)
       case BuiltinEquals(p0, p1) =>
-        // do not display "trivial" equivalences where a term is compared against itself
-        p0 != p1 && isPCVisible(p0, state) && isPCVisible(p1, state)
-      case CustomEquals(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Less(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case AtMost(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Greater(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case AtLeast(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
-      case Not(p) => isPCVisible(p, state)
-      case Or(ts) => ts.map(isPCVisible(_, state)).reduce((x, y) => x && y)
-      case And(ts) => ts.map(isPCVisible(_, state)).reduce((x, y) => x && y)
-      case Implies(p0, p1) => isPCVisible(p0, state) && isPCVisible(p1, state)
+        // Do not display "trivial" equivalences where a term is compared against itself. A copy that leaves its
+        // variable of the source as it is defines one: what was copied is printed as the value of the copy.
+        copyOf(p0, pcs).getOrElse(p0) != copyOf(p1, pcs).getOrElse(p1) &&
+          isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case CustomEquals(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Less(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case AtMost(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Greater(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case AtLeast(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Not(p) => isPCVisible(p, state, pcs)
+      case Or(ts) => ts.map(isPCVisible(_, state, pcs)).reduce((x, y) => x && y)
+      case And(ts) => ts.map(isPCVisible(_, state, pcs)).reduce((x, y) => x && y)
+      case Implies(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
       case _ => true
-    }
+    } )
+  }
 
   def formatPCs(previousPCs: InsertionOrderedSet[Term], currentPCs: InsertionOrderedSet[Term], state: State): Seq[String] = {
     val addedPCs = for (aPC <- currentPCs if !previousPCs.contains(aPC)) yield aPC
-    addedPCs.filter(isPCVisible(_, state)).map(formatTerm(_, state) + "; ").toSeq
+    addedPCs.filter(isPCVisible(_, state, currentPCs)).map(formatTerm(_, state, currentPCs)).toSeq
   }
+
+  import SourceAnnotation._
+
+  /** `source`, the text of the file that declares this logger's member, with a line comment added to every line at
+    * which a logged statement of the member ends. Only the records of the states after statements
+    * ([[AfterExecuteRecord]]) are logged, and of those the ones that [[SymbExLogger.isRecordLogged]] accepts (all
+    * of them if no front end has set it) and that end at a line of the member's file.
+    *
+    * The comment of a line shows the state after its statement as `{heap: [...], pcs_added: [...]}`: all chunks of
+    * the heap ([[formatChunks]]) and the path conditions that were added since the logged statement before it
+    * ([[formatPCs]]), which for the first logged statement are all path conditions. Consecutive logged statements
+    * that end at the same line are shown as one statement, by the state after the last of them.
+    *
+    * A chunk of a field is shown as the permission to the location that it is for, written as in the source with a
+    * pointer to the location: `acc(&n.f)` for a field of a struct and, with a front end that reports them
+    * ([[SymbExLogger.isPointerTarget]], [[SymbExLogger.variableRole]]), `acc(p)` for the target of a pointer and
+    * `acc(&x)` for a variable whose address the encoding has. In a path condition, the location itself (`n.f`, `*p`,
+    * `x`) stands for the value that it holds, and its address is `&location`. Other chunks of fields are shown by
+    * their encoding, as `acc({receiver}#field)`.
+    *
+    * An instance of a predicate and an application of a function are written as the source applies them:
+    * `name(arguments)`, or `receiver.name(arguments)` if the front end reports that the first argument is a receiver
+    * ([[SymbExLogger.hasReceiver]]), e.g. `c.Mem()` and `c.View()` for a predicate and a pure method of Gobra.
+    * Where Gobra's encoding has a value of the source in a value of an interface type, the value is shown, as the
+    * source converts it where an interface type is expected.
+    *
+    * A front end can encode a parameter or a result of the source as two variables: the one of the Viper member, and
+    * a variable of the body that the source assigns in its place, as Gobra does for those that have a name. The name
+    * of the source variable then stands for what the variable of the body has. A parameter of the member is shown as
+    * the value that this variable got from it ([[copyOf]]): by the name while the variable has that value, and
+    * by a name for an earlier value once the variable is assigned, which the line of the parameter defines. An
+    * assignment of a variable to itself, as Gobra's encoding has it for `return res`, is not shown and does not
+    * make the value of the variable an earlier one ([[registerSelfAssignment]]). What a
+    * result of the member has before the body assigns it is not shown ([[ignoreInitialResults]]). What its variable
+    * of the body has when it is declared is shown, e.g. the zero value of a named result in Go. A result that the
+    * source does not name is shown as `result`, or as `result0`, `result1`, ... if the member has several results
+    * ([[unnamedResultName]]).
+    *
+    * Not all added path conditions are shown: those that are not printed as source code are left out, i.e. those
+    * with a term that the formatters mark as not printable, with an encoded name of the Viper program or of
+    * Silicon, with `old(x)`, or with a name that [[auxiliaryAssigns]] defines by such text. So are those that are
+    * printed as the comparison of a text with itself. The heap is always shown completely.
+    *
+    * If the symbolic execution reaches a line on several paths, e.g. after it branched to unfold or fold a
+    * predicate, the states of the paths are guarded by the condition of the branch point at which the paths part:
+    * `condition ? {...} : {...}`, nested for further branch points. The condition is printed in the state of the
+    * first statement on its path. Paths whose comments are the same are shown as one, without a condition. States
+    * of statements that are executed one after the other on the same path, but not consecutively, are separated
+    * by `, then`.
+    *
+    * After that, the statements of [[auxiliaryAssigns]] are added in a further comment to the lines that they are
+    * recorded for: they define the names that the states use for values that no variable or field holds any more.
+    * A function that reads the heap has such a name for its value in an earlier heap, `name = f(arguments)` at the
+    * line after which the heap first held what the function read ([[earlierHeap]]): in a state, `f(arguments)`
+    * itself is always the value in the heap of that state.
+    * The definition of a name is left out if no state that is shown uses the name, and no definition that is added.
+    *
+    * No line is added or removed, so the result can be annotated again with the log of another member.
+    */
+  def annotateSource(source: String): String = {
+    pathEnd.holders = snaps // the symbolic execution is over: so is the stretch of the path that was executed last
+    val nodes = annotationNodes(logRecords, InsertionOrderedSet.empty)
+    val annotatedLines = visits(nodes).map(_.line).toVector.distinct.sorted
+    val states = annotatedLines.map(line => line -> renderSequence(atLine(nodes, line)).text).toMap
+    val lines = source.split("\n", -1)
+    // Printing the states has recorded the definitions of the names that they use for earlier values.
+    val definitions = auxiliaryAssignsFor(lines.indices.flatMap(index => states.get(index + 1)))
+
+    lines.zipWithIndex.map { case (text, index) =>
+      val comments = states.get(index + 1).toSeq ++ definitions.get(index + 1)
+      if (comments.isEmpty) text
+      else {
+        val (code, carriageReturn) = if (text.endsWith("\r")) (text.dropRight(1), "\r") else (text, "")
+        // A comment must neither continue on a further line nor end a block comment that its line is a part of.
+        val onOneLine = comments.map(_.replaceAll("\\s*[\\r\\n]+\\s*", " ").replace("*/", "* /"))
+        code + onOneLine.map(" // " + _).mkString + carriageReturn
+      }
+    }.mkString("\n")
+  }
+
+  /** The statements of [[auxiliaryAssigns]] to add to their lines, joined for each line. A statement that defines a
+    * name (`name = expression`) is only added if a reader needs it: if `stateComments`, the comments that show
+    * states, use the name, or if the definition of another name that is added does. The other definitions were
+    * recorded when path conditions were printed that are then left out. A statement that does not define a name is
+    * always added. */
+  private def auxiliaryAssignsFor(stateComments: Iterable[String]): immutable.Map[Int, String] = {
+    def definedName(assign: String): Option[String] = definition(assign).map(_._1)
+    val definitions = auxiliaryAssigns.values.flatten.toVector.flatMap(assign => definedName(assign).map(_ -> assign))
+    @tailrec
+    def close(used: Set[String]): Set[String] = {
+      val further = definitions.collect {
+        case (name, definition) if used(name) => identifier.findAllIn(definition).filterNot(used)
+      }.flatten
+      if (further.isEmpty) used else close(used ++ further)
+    }
+    val used = close(stateComments.iterator.flatMap(identifier.findAllIn(_)).toSet)
+    auxiliaryAssigns.iterator.flatMap { case (line, assigns) =>
+      val needed = assigns.iterator.filter(definedName(_).forall(used)).toVector
+      Option.when(needed.nonEmpty)(line.intValue -> needed.mkString("; "))
+    }.toMap
+  }
+
+  /** The logged statements among `records` and in the branches of their branch points. `previousPCs` are the path
+    * conditions of the logged statement before `records` (none before the first one). */
+  private def annotationNodes(records: Seq[SymbolicRecord], previousPCs: InsertionOrderedSet[Term]): Vector[Node] = {
+    var previous = previousPCs
+    var nodes = Vector.empty[Node]
+    records.foreach {
+      case record: AfterExecuteRecord if SymbExLogger.isRecordLogged.forall(_(record)) =>
+        lastLine(record.value).foreach { line =>
+          nodes = nodes.lastOption match {
+            // Consecutive statements of a line are shown as one: the path conditions that the earlier ones added
+            // are shown with the state after the last one.
+            case Some(Visit(`line`, _, pcsBefore)) => nodes.init :+ Visit(line, record, pcsBefore)
+            case _ => nodes :+ Visit(line, record, previous)
+          }
+          previous = pathConditions(record)
+        }
+      case branching: BranchingRecord =>
+        // Every branch continues after the logged statement before the branch point. So do the records after the
+        // branch point: if there are any, the branches were joined, and none of them is their predecessor.
+        val branches = branching.getBranches.map(annotationNodes(_, previous))
+        if (branches.exists(_.nonEmpty)) nodes :+= Fork(branching.condition, branches)
+      case _ =>
+    }
+    nodes
+  }
+
+  private def pathConditions(record: AfterExecuteRecord): InsertionOrderedSet[Term] =
+    Option(record.pcs).getOrElse(InsertionOrderedSet.empty)
+
+  /** The line at which `node` ends, if it is a line of the file that declares this logger's member: the state
+    * after a statement that spans several lines is shown at its last line. */
+  private def lastLine(node: ast.Node): Option[Int] = {
+    val memberFile = Option(member).map(_.pos).collect { case position: ast.AbstractSourcePosition => position.file }
+    val position = node match {
+      case positioned: ast.Positioned => positioned.pos
+      case _ => ast.NoPosition
+    }
+    position match {
+      case source: ast.AbstractSourcePosition =>
+        val end = source.end.getOrElse(source.start)
+        // An end position is exclusive: at the start of a line, the node has ended on the line before.
+        val line = if (end.column <= 1 && end.line > source.start.line) end.line - 1 else end.line
+        Option.when(memberFile.forall(_ == source.file))(line)
+      case other: ast.HasLineColumn => Some(other.line)
+      case _ => None
+    }
+  }
+
+  private def visits(nodes: Seq[Node]): Iterator[Visit] = nodes.iterator.flatMap {
+    case visit: Visit => Iterator.single(visit)
+    case Fork(_, branches) => branches.iterator.flatMap(visits)
+  }
+
+  /** The statements among `nodes` that end at `line`, with the branch points that lead to them. */
+  private def atLine(nodes: Seq[Node], line: Int): Vector[Node] = nodes.iterator.flatMap {
+    case visit: Visit => Option.when(visit.line == line)(visit)
+    case Fork(condition, branches) =>
+      val branchesAtLine = branches.map(atLine(_, line))
+      Option.when(branchesAtLine.exists(_.nonEmpty))(Fork(condition, branchesAtLine))
+  }.toVector
+
+  private def renderSequence(nodes: Seq[Node]): Rendering = nodes.map(renderNode) match {
+    case Seq(only) => only
+    case several => Rendering(several.map(_.embedded).mkString(", then "), isAtomic = false)
+  }
+
+  private def renderNode(node: Node): Rendering = node match {
+    case visit: Visit => Rendering(formatVisit(visit), isAtomic = true)
+    case Fork(condition, branches) =>
+      // The branches with statements at the line, each with the condition under which it is taken, if known.
+      val conditionalBranches = condition match {
+        // The second branch is taken when the condition does not hold: it comes last, without a condition.
+        case Some(c) if branches.size == 2 => Vector((Some(c), branches(0)), (None, branches(1)))
+        case _ => branches.map(edgeCondition)
+      }
+      val alternatives = conditionalBranches.collect {
+        case (branchCondition, branch) if branch.nonEmpty => (branchCondition, branch, renderSequence(branch))
+      }
+      if (alternatives.map(_._3.text).distinct.size == 1) {
+        // a single path, or paths with the same state: no condition is needed to tell them apart
+        alternatives.head._3
+      } else {
+        // The last alternative is the one that is left when the conditions of the others do not hold.
+        val guarded = alternatives.init.map { case (branchCondition, branch, rendering) =>
+          formatCondition(branchCondition, branch) + " ? " + rendering.embedded + " : "
+        }
+        Rendering(guarded.mkString + alternatives.last._3.embedded, isAtomic = false)
+      }
+  }
+
+  /** A branch of a branch point without a condition follows an edge of the control flow graph. If the edge is
+    * conditional, the branch consists of a branch point for the edge's condition, of which one branch has all the
+    * statements: the condition under which the branch is taken, and these statements. */
+  private def edgeCondition(branch: Seq[Node]): (Option[Term], Seq[Node]) = branch match {
+    case Seq(Fork(Some(condition), Seq(taken, Seq()))) => (Some(condition), taken)
+    case Seq(Fork(Some(condition), Seq(Seq(), taken))) => (Try(Not(condition)).toOption, taken)
+    case _ => (None, branch)
+  }
+
+  /** `condition` in the state of the first statement of `branch`, the branch that is taken if it holds. */
+  private def formatCondition(condition: Option[Term], branch: Seq[Node]): String = {
+    val formatted = for {
+      term <- condition
+      visit <- visits(branch).nextOption()
+    } yield withSnapsOf(visit.record) {
+      Try(formatTerm(term, visit.record.state, pathConditions(visit.record))).getOrElse("🦁" + term + "🦁")
+    }
+    formatted.getOrElse("🦁?🦁") // HIC SUNT LEONES
+  }
+
+  /** Evaluates `format` with the holders of snapshots on the path of `record`: those that were recorded up to it
+    * as `snaps`, and those that were recorded after it for values that no chunk held before. */
+  private def withSnapsOf[A](record: DataRecord)(format: => A): A = {
+    val (currentSnaps, currentLaterSnaps) = (snaps, laterSnaps)
+    snapsAtRecord.get(record.id).foreach { case (holders, end) =>
+      snaps = holders
+      laterSnaps = end.holders
+    }
+    try format finally {
+      snaps = currentSnaps
+      laterSnaps = currentLaterSnaps
+    }
+  }
+
+  private def formatVisit(visit: Visit): String = {
+    val state = visit.record.state
+    val pcs = pathConditions(visit.record)
+    // A chunk or path condition that cannot be printed must not cost the comments of all other lines.
+    def list(elements: => Seq[String]): String = Try(elements) match {
+      case Success(strings) => strings.mkString("[", ", ", "]")
+      case Failure(exception) => s"<not printable: $exception>"
+    }
+    withSnapsOf(visit.record) {
+      "{heap: " + list(formatChunks(state.h.values.toSeq, state, pcs)) +
+        ", pcs_added: " + list(readable(formatPCs(visit.previousPCs, pcs, state))) + "}"
+    }
+  }
+
+  /** Text that the formatters print for what they have no source code for: the markers that [[formatTerm]] puts
+    * around terms that it cannot print, the encoded names of the Viper program and of Silicon's symbols (as in
+    * `Intint32$$$$_E_$$$`, `slen[Int](a)` and `x@1@01`), and `old(x)` for an earlier value of `x` that has no name. */
+  private val notSourceCode = """\$|\b\w+\[[^()]*\]\(|@\d+@\d+|🦁|🐉|\bold\(""".r
+
+  private val identifier = """[\p{L}\p{Nd}_]+""".r
+
+  /** The name that a statement of [[auxiliaryAssigns]] defines, with the expression that defines it: the statement
+    * is `name = expression`, or `_, name = expression` with `_` for each other result of a call
+    * ([[formatUnheldResult]]). None for any other statement. */
+  private def definition(assign: String): Option[(String, String)] = {
+    val separator = assign.indexOf(" = ")
+    if (separator < 0) None
+    else assign.substring(0, separator).split(", ").filterNot(_ == "_") match {
+      case Array(name) if identifier.matches(name) => Some((name, assign.substring(separator + " = ".length)))
+      case _ => None
+    }
+  }
+
+  /** The names that [[auxiliaryAssigns]] defines by text that is not source code, directly or through other such
+    * names: the name that [[toVarWithPosition]] gives to an earlier value is as unreadable as the expression that
+    * it stands for, e.g. the earlier value of a heap location that is printed as `{p@1@01}#Intint$$$$_E_$$$`. */
+  private def namesWithoutSourceCode: Set[String] = {
+    val definitions = auxiliaryAssigns.values.flatten.toVector.flatMap(definition)
+    @tailrec
+    def close(names: Set[String]): Set[String] = {
+      val further = definitions.collect {
+        case (name, expression) if !names(name) && !isSourceCode(expression, names) => name
+      }
+      if (further.isEmpty) names else close(names ++ further)
+    }
+    close(Set.empty)
+  }
+
+  private def isSourceCode(text: String, namesWithoutSourceCode: Set[String]): Boolean =
+    notSourceCode.findFirstIn(text).isEmpty &&
+      (namesWithoutSourceCode.isEmpty || !identifier.findAllIn(text).exists(namesWithoutSourceCode))
+
+  /** The path conditions among `pathConditions`, as printed by [[formatPCs]], that tell a reader of the source
+    * something: those that consist of source code and do not compare a text with itself. */
+  private def readable(pathConditions: Seq[String]): Seq[String] = {
+    // Printing the path conditions has recorded the definitions of the names in them.
+    val unreadableNames = namesWithoutSourceCode
+    pathConditions.filter(pathCondition => isSourceCode(pathCondition, unreadableNames) && !comparesWithItself(pathCondition))
+  }
+
+  /** Whether a path condition is printed as an equality of two identical texts, such as `(n == n)` for a parameter
+    * and the local copy that it is assigned to, which both have the parameter's name: it says nothing. */
+  private def comparesWithItself(pathCondition: String): Boolean =
+    pathCondition.length > 2 && pathCondition.head == '(' && pathCondition.last == ')' && {
+      val equality = pathCondition.substring(1, pathCondition.length - 1)
+      // the positions of ` == ` outside of all brackets
+      var depth = 0
+      val operators = equality.indices.filter { index =>
+        equality(index) match {
+          case '(' | '[' | '{' => depth += 1; false
+          case ')' | ']' | '}' => depth -= 1; false
+          case _ => depth == 0 && equality.startsWith(" == ", index)
+        }
+      }
+      operators match {
+        case Seq(index) => equality.substring(0, index) == equality.substring(index + " == ".length)
+        case _ => false
+      }
+    }
 
   def populateWhileLoops(stmts: Seq[ast.Stmt]): Unit = {
     for (stmt <- stmts) {
@@ -930,13 +1978,26 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   }
 
   def resetMaps(): Unit = {
-    snaps.clear()
+    snaps = immutable.VectorMap.empty
+    laterSnaps = immutable.VectorMap.empty
+    pathEnd = new PathEnd
+    snapsAtBranchPoint.clear()
+    snapsOfEarlierBranches.clear()
+    snapsAtRecord.clear()
     freshTerms.clear()
     functionApps.clear()
     variableNames.clear()
+    addressVariables.clear()
+    callResults.clear()
+    unheldResultNames.clear()
+    copies.clear()
+    resultVariables.clear()
+    unnamedResults.clear()
     predicateNames.clear()
     whileLoops.clear()
     registerVariables(member)
+    registerUnnamedResults()
+    registerResultVariables()
   }
 
   SymbExLogger.loggers += this -> ()

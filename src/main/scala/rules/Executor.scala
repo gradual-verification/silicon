@@ -21,10 +21,7 @@ import viper.silver.{ast, cfg}
 import viper.silicon.decider.RecordedPathConditions
 import viper.silicon.interfaces._
 import viper.silicon.logger.SymbExLogger
-import viper.silicon.logger.records.data.EndRecord
-import viper.silicon.logger.records.data.LoopInRecord
-import viper.silicon.logger.records.data.LoopOutRecord
-import viper.silicon.logger.records.data.{CommentRecord, ConditionalEdgeRecord, ExecuteRecord, MethodCallRecord}
+import viper.silicon.logger.records.data.{AfterExecuteRecord, CommentRecord, ConditionalEdgeRecord, EndRecord, ExecuteRecord, LoopInRecord, LoopOutRecord, MethodCallRecord}
 import viper.silicon.state._
 import viper.silicon.state.terms._
 import viper.silicon.utils.ast.{BigAnd, extractPTypeFromExp, simplifyVariableName}
@@ -274,8 +271,6 @@ object executor extends ExecutionRules {
              *   - Follow the outgoing edges
              */
             val inv: Exp = if (invs.nonEmpty) { invs.head } else { TrueLit()() }
-            val sepIdentifier = v.symbExLog.openScope(new LoopInRecord(inv, s, v.decider.pcs))
-            v.symbExLog.populateSnaps(s.h.values.toSeq, s, inv)
 
             /* Havoc local variables that are assigned to in the loop body */
             val wvs = sLocal.methodCfg.writtenVars(block)
@@ -298,7 +293,6 @@ object executor extends ExecutionRules {
             (executionFlowController.locally(sBody, v)((s0, v0) => {
                 v0.decider.prover.comment("Loop head block: Check well-definedness of invariant")
                 val mark = v0.decider.setPathConditionMark()
-                v0.symbExLog.closeScope(sepIdentifier) // not sure if this is supposed to go here
                 produces(s0, freshSnap, invs, ContractNotWellformed, v0)((s1, v1) => {
                   phase1data = phase1data :+ (s1,
                                               v1.decider.pcs.after(mark),
@@ -310,11 +304,25 @@ object executor extends ExecutionRules {
                 v0.decider.prover.comment("Loop head block: Establish invariant")
                 consumes(s0, invs, false, LoopInvariantNotEstablished, v0)((sLeftover, _, v1) => {
                   v1.decider.prover.comment("Loop head block: Execute statements of loop head block (in invariant state)")
-                  phase1data.foldLeft(Success(): VerificationResult) {
+                  // The loop is executed once for each state in which the invariant can hold: an invariant with a
+                  // conditional or an implication is produced into several states. These executions are alternative
+                  // paths, and the log is told so, as it is for the edges that leave a block.
+                  val uidInvariantStates =
+                    Option.when(phase1data.size > 1)(v1.symbExLog.insertBranchPoint(phase1data.size))
+                  val loopResult = phase1data.zipWithIndex.foldLeft(Success(): VerificationResult) {
                     case (result, _) if !result.continueVerification => result
-                    case (intermediateResult, (s1, pcs, ff1, fm1)) => /* [BRANCH-PARALLELISATION] ff1, m1 */
+                    case (intermediateResult, ((s1, pcs, ff1, fm1), stateIndex)) => /* [BRANCH-PARALLELISATION] ff1, m1 */
+                      // Like a conditional edge, each of them is taken under a condition: the branch conditions
+                      // under which the invariant was produced into its state.
+                      val uidInvariantState = uidInvariantStates.map { uid =>
+                        if (stateIndex > 0) v1.symbExLog.switchToNextBranch(uid)
+                        v1.symbExLog.markReachable(uid)
+                        val uidState = v1.symbExLog.insertBranchPoint(2, Some(And(pcs.branchConditions)))
+                        v1.symbExLog.markReachable(uidState)
+                        uidState
+                      }
                       val s2 = s1.copy(invariantContexts = sLeftover.h +: s1.invariantContexts)
-                      intermediateResult combine executionFlowController.locally(s2, v1)((s3, v2) => {
+                      val resultForState = intermediateResult combine executionFlowController.locally(s2, v1)((s3, v2) => {
                         v2.decider.declareAndRecordAsFreshFunctions(ff1 -- v2.decider.freshFunctions) /* [BRANCH-PARALLELISATION] */
                         v2.decider.declareAndRecordAsFreshMacros(fm1.filter(!v2.decider.freshMacros.contains(_)))  /* [BRANCH-PARALLELISATION] */
                         v2.decider.assume(pcs.assumptions, Option.when(withExp)(DebugExp.createInstance("Loop invariant", pcs.assumptionExps)), false)
@@ -322,6 +330,9 @@ object executor extends ExecutionRules {
                         if (v2.decider.checkSmoke())
                           Success()
                         else {
+                          v2.symbExLog.populateSnaps(s3, inv)
+                          val sepIdentifier = v2.symbExLog.openScope(new LoopInRecord(inv, s3, v2.decider.pcs))
+                          v2.symbExLog.closeScope(sepIdentifier)
                           execs(s3, stmts, v2)((s4, v3) => {
                             val edgeCondWelldefinedness = {
                               v1.decider.prover.comment("Loop head block: Check well-definedness of edge conditions")
@@ -335,7 +346,11 @@ object executor extends ExecutionRules {
                               }
                             }
                             v3.decider.prover.comment("Loop head block: Follow loop-internal edges")
-                            edgeCondWelldefinedness combine follows(s4, sortedEdges, WhileFailed, v3, joinPoint, pathId)(Q)})}})}})}))
+                            edgeCondWelldefinedness combine follows(s4, sortedEdges, WhileFailed, v3, joinPoint, pathId)(Q)})}})
+                      uidInvariantState.foreach(uid => v1.symbExLog.endBranchPoint(uid))
+                      resultForState}
+                  uidInvariantStates.foreach(uid => v1.symbExLog.endBranchPoint(uid))
+                  loopResult})}))
 
           case _ =>
             /* We've reached a loop head block via an edge other than an in-edge: a normal edge or
@@ -344,7 +359,6 @@ object executor extends ExecutionRules {
              */
             v.decider.prover.comment("Loop head block: Re-establish invariant")
             val sepIdentifier = v.symbExLog.openScope(new LoopOutRecord(invs.head, sLocal, v.decider.pcs))
-            v.symbExLog.populateSnaps(sLocal.h.values.toSeq, sLocal, invs.head)
             consumes(sLocal, invs, false, e => LoopInvariantNotPreserved(e), v)((s1, _, v1) => {
               v1.symbExLog.closeScope(sepIdentifier)
               val sepIdentifierEnd = v1.symbExLog.openScope(new EndRecord(s1, v1.decider.pcs))
@@ -381,9 +395,11 @@ object executor extends ExecutionRules {
           (Q: (State, Verifier) => VerificationResult)
           : VerificationResult = {
     val sepIdentifier = v.symbExLog.openScope(new ExecuteRecord(stmt, s, v.decider.pcs))
-    v.symbExLog.populateSnaps(s.h.values.toSeq, s, stmt)
     exec2(s, stmt, v)((s1, v1) => {
       v1.symbExLog.closeScope(sepIdentifier)
+      v1.symbExLog.populateSnaps(s1, stmt)
+      val sepIdentifierAfter = v1.symbExLog.openScope(new AfterExecuteRecord(stmt, s1, v1.decider.pcs))
+      v1.symbExLog.closeScope(sepIdentifierAfter)
       Q(s1, v1)})
   }
 
@@ -419,6 +435,7 @@ object executor extends ExecutionRules {
         v.symbExLog.registerVariable(decl)
         val x = decl.localVar
         val (t, newExp) = v.decider.fresh(x)
+        v.symbExLog.ignoreTerm(t)
         Q(s.copy(g = s.g + (x -> (t, newExp))), v)
 
       case ass @ ast.LocalVarAssign(x, rhs) =>
@@ -590,6 +607,11 @@ object executor extends ExecutionRules {
             val postCondId = v2.symbExLog.openScope(postCondLog)
             val outs = meth.formalReturns.map(_.localVar)
             val gOuts = Store(outs.map(x => (x, v2.decider.fresh(x))).toMap)
+            // The results get the names of the callee's result parameters: the log prints them as the variables
+            // of the caller that are assigned them, or names them after the call.
+            outs.zipWithIndex.foreach { case (out, index) =>
+              v2.symbExLog.registerCallResult(gOuts.values(out)._1, call, tArgs, index)
+            }
             val s4 = s3.copy(g = s3.g + gOuts, oldHeaps = s3.oldHeaps + (Verifier.PRE_STATE_LABEL -> magicWandSupporter.getEvalHeap(s1)))
             produces(s4, freshSnap, meth.posts, _ => pveCallTransformed, v2)((s5, v3) => {
               v3.symbExLog.closeScope(postCondId)
@@ -730,14 +752,6 @@ object executor extends ExecutionRules {
             (None, None)
          }
          v.decider.assumeDefinition(BuiltinEquals(t, rhs), debugExp)
-         // Gobra's awful intermediate variables
-         if (SymbExLogger.isBigNVar(t) && SymbExLogger.isFreshNameVar(rhs)) {
-           v.symbExLog.freshTerms += rhs -> t
-         } else if (SymbExLogger.isBigNVar(rhs) || SymbExLogger.isFreshNameVar(rhs)) {
-           v.symbExLog.freshTerms += rhs -> t
-         } else {
-           v.symbExLog.freshTerms += t -> rhs
-         }
          (t, eNew)
      }
    }

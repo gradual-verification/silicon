@@ -51,7 +51,8 @@ trait SymbolicExecutionRules {
     // incompleteness, every error encountered MUST be checked against
     // VerificationError list returned by verifier!
     val sepIdentifier = v.symbExLog.openScope(new ErrorRecord(ve, s, v.decider.pcs))
-    v.symbExLog.populateSnaps(s.h.values.toSeq, s, ve.offendingNode)
+    // CANNOT call populateSnaps here because the error can be caused by
+    // unconsolidated heap incompleteness
     v.symbExLog.closeScope(sepIdentifier)
     if (s.retryLevel == 0 && !ve.isExpected) {
       if (Verifier.config.generateBlockMessages()) {

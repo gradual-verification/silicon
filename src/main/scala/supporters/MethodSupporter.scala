@@ -13,14 +13,13 @@ import viper.silver.components.StatefulComponent
 import viper.silver.verifier.errors._
 import viper.silicon.interfaces._
 import viper.silicon.decider.Decider
-import viper.silicon.logger.records.data.WellformednessCheckRecord
+import viper.silicon.logger.records.data.{BeginRecord, EndRecord, WellformednessCheckRecord}
 import viper.silicon.rules.{consumer, executionFlowController, executor, producer}
 import viper.silicon.state.{State, Store}
 import viper.silicon.state.State.OldHeaps
 import viper.silicon.verifier.{Verifier, VerifierComponent}
 import viper.silicon.utils.freshSnap
 import viper.silicon.Map
-import viper.silicon.logger.records.data.EndRecord
 import viper.silver.reporter.WarningsDuringVerification
 import viper.silver.verifier.VerifierWarning
 
@@ -108,9 +107,11 @@ trait DefaultMethodVerificationUnitProvider extends VerifierComponent { v: Verif
                     Success()})})
             && {
                executionFlowController.locally(s2a, v2)((s3, v3) =>  {
+                 val sepIdentifier = v3.symbExLog.openScope(new BeginRecord(method, s3, v3.decider.pcs))
+                 v3.symbExLog.closeScope(sepIdentifier)
                   exec(s3, body, v3)((s4, v4) => {
                     val sepIdentifier = v4.symbExLog.openScope(new EndRecord(s4, v4.decider.pcs))
-                    v4.symbExLog.populateSnaps(s4.h.values.toSeq, s, method)
+                    v4.symbExLog.populateSnaps(s4, method)
                     v4.symbExLog.closeScope(sepIdentifier)
                     consumes(s4, posts, false, postViolated, v4)((_, _, _) =>
                       Success())

@@ -30,6 +30,8 @@ object LogConfig {
     isBlackList = false,
     includeStore = true, includeHeap = true, includeOldHeap = false, includePcs = true,
     List(
+      RecordConfig("after execute", None),
+      RecordConfig("begin", None),
       RecordConfig("comment", None),
       RecordConfig("conditional edge", None),
       RecordConfig("end", None),
@@ -37,7 +39,6 @@ object LogConfig {
       RecordConfig("error", None),
       RecordConfig("loop in", None),
       RecordConfig("loop out", None),
-      RecordConfig("method call", None),
       // branching records are always recorded
       RecordConfig("joining", None)
     ))
