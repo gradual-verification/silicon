@@ -15,9 +15,10 @@ import viper.silicon.logger.{LogConfig, MemberSymbExLog, SymbExLog, SymbExLogger
 import viper.silicon.logger.records.data.{AfterExecuteRecord, CommentRecord, DataRecord, EndRecord, ExecuteRecord}
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.state.{BasicChunk, BasicChunkIdentifier, Heap, Identifier, State, Store}
-import viper.silicon.state.terms.{App, BuiltinEquals, DomainFun, FullPerm, Greater, IntLiteral, Less, NoPerm, Not, Null, PermLess, Plus, Term, Var, sorts}
+import viper.silicon.state.terms.{And, App, BuiltinEquals, DomainFun, FractionPermLiteral, FullPerm, Greater, Implies, IntLiteral, Ite, Less, Macro, NoPerm, Not, Null, PermIntDiv, PermLess, PermMin, PermMinus, PermPlus, Plus, Term, Var, sorts}
 import viper.silicon.verifier.Verifier
 import viper.silver.ast
+import viper.silver.utility.Common.Rational
 
 class SourceAnnotationTests extends AnyFunSuite {
   override protected def withFixture(test: NoArgTest): Outcome = SymbExLogger.synchronized {
@@ -579,5 +580,229 @@ class SourceAnnotationTests extends AnyFunSuite {
       "\tx = 1 // {heap: [], pcs_added: [(Pとyと_3_2 != UNIT)]}",
       "\tx = 2 // (y == null) ? {heap: [P(y), Q(y)], pcs_added: [(y == null)]} : {heap: [], pcs_added: [(y != null)]}" +
         " // Pとyと_3_2 = P(y)"))
+  }
+
+  /** What an instance of a predicate holds: the snapshot of the instance. */
+  private lazy val instanceSnapshot = Var(Identifier("$t", "@", "9@01"), sorts.Snap, false)
+
+  test("a value that only an unfolding expression unfolded is named as what the location holds in the predicate") {
+    val f = new Fixture
+    val instance = holding("P", yValue, instanceSnapshot)
+    // the first statement brings the instance into the heap
+    f.executed(assignment(2), state(1, instance))
+    // The second statement evaluates `unfolding P(y) in ...`. While it does, the instance is unfolded into Q(y), and
+    // the path conditions keep a fact about what Q(y) holds. The state after the statement has the instance again.
+    val second = assignment(3)
+    f.log(new ExecuteRecord(second, state(1, instance), null))
+    f.logger.recordUnfolding(state(1, instance), "P", Seq(yValue), FullPerm, instanceSnapshot,
+      state(1, holding("Q", yValue, heldValue)))
+    f.executed(second, state(1, instance), isHeld)
+
+    assert(f.annotated(source).slice(1, 3) == Seq(
+      // the name is defined where the instance first has this content, and not where the expression is evaluated
+      "\tx = 1 // {heap: [P(y)], pcs_added: []} // Qとyと_2_2 = unfolding P(y) in Q(y)",
+      "\tx = 2 // {heap: [P(y)], pcs_added: [(Qとyと_2_2 != UNIT)]}"))
+  }
+
+  test("without a state that has the predicate instance, the value is named at the statement that unfolded it") {
+    val f = new Fixture
+    f.executed(assignment(2), state(1))
+    // The second statement gets the instance and gives it away again, e.g. a call for its callee, and it evaluates
+    // an unfolding expression in between.
+    val second = assignment(3)
+    f.log(new ExecuteRecord(second, state(1), null))
+    f.logger.recordUnfolding(state(1, holding("P", yValue, instanceSnapshot)), "P", Seq(yValue), FullPerm,
+      instanceSnapshot, state(1, holding("Q", yValue, heldValue)))
+    f.executed(second, state(1), isHeld)
+
+    assert(f.annotated(source).slice(1, 3) == Seq(
+      "\tx = 1 // {heap: [], pcs_added: []}",
+      "\tx = 2 // {heap: [], pcs_added: [(Qとyと_3_2 != UNIT)]} // Qとyと_3_2 = unfolding P(y) in Q(y)"))
+  }
+
+  test("a value from an unfolding expression is printed as the chunk of a state that holds it, and keeps its name") {
+    val f = new Fixture(lastLine = 5)
+    val half = FractionPermLiteral(Rational(1, 2))
+    val instance = BasicChunk(PredicateID, BasicChunkIdentifier("P"), Seq(yValue), None, instanceSnapshot, None, half, None)
+    val unfolded = holding("Q", yValue, heldValue)
+    f.executed(assignment(2), state(1, instance))
+    f.logger.recordUnfolding(state(1, instance), "P", Seq(yValue), half, instanceSnapshot, state(1, unfolded))
+    // an unfold statement: a chunk of the state now holds the value
+    f.executed(assignment(3), state(1, unfolded), isHeld)
+    // the value is replaced: it is the one that the instance held, with the permission that the path had to it
+    f.executed(assignment(4), state(1), isHeld, BuiltinEquals(heldValue, viper.silicon.state.terms.Unit))
+
+    assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
+      "\tx = 1 // {heap: [acc(P(y), 1/2)], pcs_added: []} // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)",
+      "\tx = 2 // {heap: [Q(y)], pcs_added: [(Q(y) != UNIT)]}",
+      "\tx = 3 // {heap: [], pcs_added: [(Qとyと_2_2 == UNIT)]}"))
+  }
+
+  test("the instance is written as the expression unfolded it if its permission in the heap is not source code") {
+    val f = new Fixture
+    // The path has an amount of the instance that Silicon has a name of its own for, as after it took a part of the
+    // permission for a callee and got it back. The heap shows that name.
+    val instance =
+      BasicChunk(PredicateID, BasicChunkIdentifier("P"), Seq(yValue), None, instanceSnapshot, None, readPermission, None)
+    f.executed(assignment(2), state(1, instance))
+    val second = assignment(3)
+    f.log(new ExecuteRecord(second, state(1, instance), null))
+    f.logger.recordUnfolding(state(1, instance), "P", Seq(yValue), FractionPermLiteral(Rational(1, 2)),
+      instanceSnapshot, state(1, holding("Q", yValue, heldValue)))
+    f.executed(second, state(1, instance), isHeld)
+
+    val lines = f.annotated(source).slice(1, 3)
+    // a definition with that name would not be source code, and neither would the path condition about the value
+    assert(lines.head.endsWith(" // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)"))
+    assert(lines.head.contains("{heap: [acc(P(y), 🐉$k@4@16🐉)], pcs_added: []}"))
+    assert(lines(1).endsWith(", pcs_added: [(Qとyと_2_2 != UNIT)]}"))
+  }
+
+  test("another predicate that held the snapshot of the unfolded instance first is not taken for the instance") {
+    val f = new Fixture(lastLine = 5)
+    // The body of P(y) is R(y) alone, so both hold the same snapshot. The path has P(y), unfolds it with a
+    // statement, and then looks into R(y) with an unfolding expression.
+    val inner = holding("R", yValue, instanceSnapshot)
+    f.executed(assignment(2), state(1, holding("P", yValue, instanceSnapshot)))
+    f.executed(assignment(3), state(1, inner))
+    val third = assignment(4)
+    f.log(new ExecuteRecord(third, state(1, inner), null))
+    f.logger.recordUnfolding(state(1, inner), "R", Seq(yValue), FullPerm, instanceSnapshot,
+      state(1, holding("Q", yValue, heldValue)))
+    f.executed(third, state(1, inner), isHeld)
+
+    assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
+      "\tx = 1 // {heap: [P(y)], pcs_added: []}",
+      "\tx = 2 // {heap: [R(y)], pcs_added: []}",
+      // P(y) cannot be unfolded into Q(y)
+      "\tx = 3 // {heap: [R(y)], pcs_added: [(Qとyと_4_2 != UNIT)]} // Qとyと_4_2 = unfolding R(y) in Q(y)"))
+  }
+
+  test("a chunk of another path that equals one from an unfolding expression is a chunk of the states of its path") {
+    val f = new Fixture(lastLine = 5)
+    val instance = holding("P", yValue, instanceSnapshot)
+    f.executed(assignment(2), state(1, instance))
+    f.branch(Some(yIsNull))(
+      () => {
+        // this path looks into the instance with an unfolding expression
+        val second = assignment(3)
+        f.log(new ExecuteRecord(second, state(1, instance), null))
+        f.logger.recordUnfolding(state(1, instance), "P", Seq(yValue), FullPerm, instanceSnapshot,
+          state(1, holding("Q", yValue, heldValue)))
+        f.executed(second, state(1, instance), yIsNull, isHeld)
+        f.executed(assignment(4), state(1, instance), yIsNull, isHeld)
+      },
+      () => {
+        // this path unfolds the instance with a statement, into an equal chunk, which it then gives away
+        f.executed(assignment(3), state(1, holding("Q", yValue, heldValue)), Not(yIsNull))
+        f.executed(assignment(4), state(1), Not(yIsNull), isHeld)
+      })
+
+    assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
+      "\tx = 1 // {heap: [P(y)], pcs_added: []} // Qとyと_2_2 = unfolding P(y) in Q(y)",
+      "\tx = 2 // (y == null) ? {heap: [P(y)], pcs_added: [(y == null), (Qとyと_2_2 != UNIT)]} : " +
+        "{heap: [Q(y)], pcs_added: [(y != null)]} // Qとyと_3_2 = Q(y)",
+      "\tx = 3 // (y == null) ? {heap: [P(y)], pcs_added: []} : {heap: [], pcs_added: [(Qとyと_3_2 != UNIT)]}"))
+  }
+
+  private lazy val half = FractionPermLiteral(Rational(1, 2))
+
+  /** The amount that Silicon took from a chunk when the terms alone did not tell whether the chunk is the one to
+    * take from: a macro for `isThatChunk ? part : none`, which the logger is told about. */
+  private def takenFrom(f: Fixture, isThatChunk: Term, part: Term = half): Term = {
+    val taken = App(Macro(Identifier("mce_pTaken", "@", "8@15"), Seq(), sorts.Perm), Seq())
+    f.logger.addMacro(taken, Ite(isThatChunk, part, NoPerm))
+    taken
+  }
+
+  /** A chunk that is printed as `P(argument)`, with the given amount of permission. */
+  private def instanceOf(argument: Term, amount: Term): BasicChunk =
+    BasicChunk(PredicateID, BasicChunkIdentifier("P"), Seq(argument), None, instanceSnapshot, None, amount, None)
+
+  test("an amount that Silicon took from a chunk is written out if the path conditions equate the chunk's arguments") {
+    val f = new Fixture
+    // A callee got half of P(f(z)) and returned it, and z is a copy of y that was made through a temporary: P(f(y))
+    // is that instance, which only the path conditions tell. One of them is a conjunction with one of the equalities.
+    val z = Var(Identifier("z", "@", "1@01"), sorts.Ref, false)
+    val temporary = Var(Identifier("t", "@", "2@01"), sorts.Ref, false)
+    def address(pointer: Term): Term = App(DomainFun(Identifier("f"), Seq(sorts.Ref), sorts.Ref), Seq(pointer))
+    val taken = takenFrom(f, BuiltinEquals(address(yValue), address(z)))
+    f.executed(assignment(2), state(1, instanceOf(address(yValue), PermPlus(PermMinus(FullPerm, taken), half))),
+      BuiltinEquals(z, temporary), And(BuiltinEquals(temporary, yValue), Greater(xValue(1), IntLiteral(0))))
+
+    // the whole permission less a half plus a half
+    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [P(f(y))], pcs_added: []}")
+  }
+
+  test("nothing was taken from a chunk if the path conditions tell its arguments from those of the chunk to take from") {
+    val f = new Fixture
+    val z = Var(Identifier("z", "@", "1@01"), sorts.Ref, false)
+    val taken = takenFrom(f, BuiltinEquals(yValue, z))
+    f.executed(assignment(2), state(1, instanceOf(yValue, PermMinus(half, taken))), Not(BuiltinEquals(z, yValue)))
+
+    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), 1/2)], pcs_added: []}")
+  }
+
+  test("an amount that Silicon took stays as it is while the path conditions do not say whether the chunk is that one") {
+    val f = new Fixture
+    // half of P(5) was taken, and the path has P(x)
+    val isThatChunk = BuiltinEquals(xValue(1), IntLiteral(5))
+    val chunk = instanceOf(xValue(1), PermMinus(FullPerm, takenFrom(f, isThatChunk)))
+    f.executed(assignment(2), state(1, chunk))
+    // a later statement finds out
+    f.executed(assignment(3), state(1, chunk), isThatChunk)
+
+    assert(f.annotated(source).slice(1, 3) == Seq(
+      "\tx = 1 // {heap: [acc(P(x), (1.0-🦁mce_pTaken@8@15🦁))], pcs_added: []}",
+      "\tx = 2 // {heap: [acc(P(x), 1/2)], pcs_added: [(x == 5)]}"))
+  }
+
+  /** A variable `p` of the source for a permission amount, and a state in which it has its value. */
+  private lazy val p = ast.LocalVar("p", ast.Perm)()
+  private lazy val pValue = Var(Identifier("p", "@", "3@01"), sorts.Perm, false)
+  private def stateWithAmount(chunks: BasicChunk*): State = {
+    val current = state(1, chunks: _*)
+    current.copy(g = current.g + (p -> (pValue, None)))
+  }
+
+  test("the smaller one of what a chunk has and what is needed is taken, if the path conditions say which it is") {
+    // Silicon takes the smaller one of the amount p that the chunk has and the amount that is needed.
+    def taking(f: Fixture, needed: Term): BasicChunk =
+      instanceOf(yValue, PermMinus(pValue, takenFrom(f, BuiltinEquals(yValue, yValue), PermMin(pValue, needed))))
+
+    // A half is needed, and p is the whole permission: an assignment defines it as that fraction.
+    val assigned = new Fixture
+    assigned.executed(assignment(2), stateWithAmount(taking(assigned, half)), BuiltinEquals(pValue, FullPerm))
+    assert(assigned.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-1/2))], pcs_added: [(p == 1.0)]}")
+
+    // A half of p is needed, and p is not negative.
+    val halved = new Fixture
+    halved.executed(assignment(2), stateWithAmount(taking(halved, PermIntDiv(pValue, IntLiteral(2)))),
+      PermLess(NoPerm, pValue))
+    assert(halved.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-(p/2)))], pcs_added: [(0.0<p)]}")
+
+    // A quarter is needed, and nothing is known about p: the amount that was taken stays as it is.
+    val unknown = new Fixture
+    unknown.executed(assignment(2), stateWithAmount(taking(unknown, FractionPermLiteral(Rational(1, 4)))))
+    assert(unknown.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-🦁mce_pTaken@8@15🦁))], pcs_added: []}")
+  }
+
+  test("a condition that only says that one location holds one value is left out") {
+    val f = new Fixture
+    // The path has P(x) and P(5), which are the same instance if x is 5.
+    val otherValue = Var(Identifier("$t", "@", "2@01"), sorts.Snap, false)
+    val sameLocation = BuiltinEquals(xValue(1), IntLiteral(5))
+    val sameValue = BuiltinEquals(heldValue, otherValue)
+    f.executed(assignment(2),
+      stateWithAmount(holding("P", xValue(1), heldValue), holding("P", IntLiteral(5), otherValue)),
+      // what Silicon assumes about two chunks that can be aliases, also for a chunk with an amount that may be none
+      Implies(sameLocation, sameValue),
+      Implies(And(sameLocation, PermLess(NoPerm, pValue)), sameValue),
+      // another conclusion from that condition, and that conclusion from another condition
+      Implies(sameLocation, Greater(xValue(1), IntLiteral(0))),
+      Implies(yIsNull, sameValue))
+
+    assert(f.annotated(source)(1) ==
+      "\tx = 1 // {heap: [P(x), P(5)], pcs_added: [((x == 5) ==> (x > 0)), ((y == null) ==> (P(x) == P(5)))]}")
   }
 }

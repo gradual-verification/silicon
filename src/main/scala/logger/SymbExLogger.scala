@@ -19,6 +19,7 @@ import viper.silicon.logger.records.structural.BranchingRecord
 import viper.silicon.logger.renderer.SimpleTreeRenderer
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.state.BasicChunk
+import viper.silicon.state.BasicChunkIdentifier
 import viper.silicon.state.Heap
 import viper.silicon.state.Identifier
 import viper.silicon.state.State
@@ -489,6 +490,12 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         registerSelfAssignment(after.value, after.state, after.pcs)
       case _ =>
     }
+    s match {
+      case begin: BeginRecord if begin.value != null => lastNode = begin.value
+      case execute: ExecuteRecord if execute.value != null => lastNode = execute.value
+      case after: AfterExecuteRecord if after.value != null => lastNode = after.value
+      case _ =>
+    }
     whenOpen { appendDataRecord(s) }
     insert(new OpenScopeRecord(s))
     s.id
@@ -674,6 +681,17 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   /** The chunk that first held the snapshot `snap` on the path that is executed or formatted, and the node after
     * which it did. */
   private def firstHolder(snap: Term): Option[(BasicChunk, ast.Node)] = snaps.get(snap).orElse(laterSnaps.get(snap))
+
+  /** The chunks that an `unfolding` expression unfolded an instance of a predicate into ([[recordUnfolding]]), with
+    * the instance. Such a chunk is not a chunk of the state after a statement: it only exists while the expression
+    * is evaluated, but the path conditions keep what the body of the predicate says about the value that it holds.
+    * The chunks are told by their identity: an equal chunk can be in a state of another path, where an `unfold`
+    * statement unfolded the instance. */
+  private val unfoldedFrom =
+    java.util.Collections.synchronizedMap(new java.util.IdentityHashMap[BasicChunk, BasicChunk]())
+  /** The node that the symbolic execution has reached: the statement that is executed, or the one that was executed
+    * last, and the member before its first statement. */
+  private var lastNode: ast.Node = member
   val freshTerms: mutable.Map[Term, Term] = TrieMap[Term, Term]()
   val varAssignedAfterNode: mutable.Map[Term, ast.Node] = TrieMap[Term, ast.Node]()
   val termsToIgnore: mutable.Set[Term] = mutable.Set[Term]()
@@ -1183,12 +1201,43 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         formatBasicChunk(holder, state, pcs)
       case None => firstHolder(term) match {
         case Some((chunk, node)) =>
-          // permission for said field of struct does not exist in heap,
-          // it was a previous one, append position
-          toVarWithPosition(formatBasicChunk(chunk, state, pcs), node)
+          Option(unfoldedFrom.get(chunk)) match {
+            case Some(instance) =>
+              // only an unfolding expression unfolded a chunk that held the value: it is what the location holds
+              // in the instance of the predicate
+              formatUnfoldedValue(chunk, instance, node, state, pcs)
+            case None =>
+              // permission for said field of struct does not exist in heap,
+              // it was a previous one, append position
+              toVarWithPosition(formatBasicChunk(chunk, state, pcs), node)
+          }
         case None => neverHeld
       }
     }
+
+  /** A name for the value that `chunk` held while an `unfolding` expression had unfolded `instance` into it
+    * ([[recordUnfolding]]). The value is what the location of `chunk` holds in the instance, so the name is defined
+    * as `unfolding instance in location`.
+    *
+    * The definition is placed where it holds first: at the node after which a chunk of the path first held the
+    * instance with this content. That can be an earlier statement than the one that evaluated the expression, which
+    * may itself change the instance, as a call does whose precondition looks into a predicate that it then
+    * modifies. The permission to the instance is written as [[formatChunks]] writes that chunk, i.e. as the heap of
+    * that state shows it. If that is not source code, as for an amount that Silicon has a name of its own for after
+    * it took a part of the permission, or if no chunk of a recorded state held the instance, the permission is
+    * written as the expression unfolded it, which `instance` is; in the latter case the definition is placed at
+    * `node`, at which the expression was evaluated. An instance of another predicate that held the same snapshot
+    * first, as one does whose body is the instance alone, is not the instance. */
+  private def formatUnfoldedValue(chunk: BasicChunk, instance: BasicChunk, node: ast.Node, state: State,
+                                  pcs: InsertionOrderedSet[Term]): String = {
+    val holder = firstHolder(instance.snap)
+      .filter { case (held, _) => held.resourceID == PredicateID && held.id == instance.id }
+    val permission = holder.map { case (held, _) => formatChunks(Seq(held), state, pcs).head }
+      .filter(isSourceCode(_, Set.empty))
+      .getOrElse(formatChunks(Seq(instance), state, pcs).head)
+    val location = formatBasicChunk(chunk, state, pcs)
+    nameAtPosition(location, holder.map(_._2).getOrElse(node))(_ + " = unfolding " + permission + " in " + location)
+  }
 
   /** A snapshot that no chunk holds on the path that is formatted cannot be printed. */
   private def notHeld(snap: Term): Nothing = throw new NoSuchElementException("no chunk holds the value " + snap)
@@ -1352,6 +1401,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case FractionPerm(n, d) => "(" + formatTerm(n, state, pcs) + "/" + formatTerm(d, state, pcs) + ")"
       case PermPlus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "+" + formatTerm(p1, state, pcs) + ")"
       case PermMinus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "-" + formatTerm(p1, state, pcs) + ")"
+      case PermIntDiv(p, divisor) => "(" + formatTerm(p, state, pcs) + "/" + formatTerm(divisor, state, pcs) + ")"
       case PermLess(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<" + formatTerm(p1, state, pcs) + ")"
       case PermAtMost(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<=" + formatTerm(p1, state, pcs) + ")"
       case SeqRanged(p0, p1) => "[" + formatTerm(p0, state, pcs) + ".." + formatTerm(p1, state, pcs) + "]"
@@ -1504,6 +1554,36 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     case _ => false
   }
 
+  /** Whether the chunk that holds `snap` is recorded so that `snap` can be printed as a value: `snap` is a value
+    * that Silicon made up, or a part of a snapshot in the sort of a value. */
+  private def isValueSnapshot(snap: Term): Boolean = snap match {
+    case Var(SuffixedIdentifier(prefix, _, _), _, _) => prefix.name.contains("$")
+    case _: SortWrapper => true
+    case _ => false
+  }
+
+  /** An `unfolding` expression was evaluated. In the state `before`, it took the amount `permission` of the instance
+    * `predicate(arguments)`, which holds `snapshot`, and unfolded it into the chunks of `unfolded`, the state in
+    * which it evaluated its body. Afterwards these chunks are gone, but the path conditions keep what the body of the
+    * predicate says about the values that they hold.
+    *
+    * The chunks that hold a value that no chunk of `before` holds are therefore recorded, like the chunks of the
+    * states after statements ([[populateSnaps]]), so that the value can be printed: as what the location holds in
+    * the instance ([[formatUnfoldedValue]]). A chunk that was recorded for the value before stays recorded. */
+  def recordUnfolding(before: State, predicate: String, arguments: Seq[Term], permission: Term, snapshot: Term,
+                      unfolded: State): Unit = whenEnabled {
+    // the instance as the expression unfolded it: the chunks of the heap that provided it can have other amounts
+    val instance = BasicChunk(PredicateID, BasicChunkIdentifier(predicate), arguments, None,
+      snapshot.convert(sorts.Snap), None, permission, None)
+    val heldBefore = before.h.values.collect { case chunk: BasicChunk => chunk.snap }.toSet
+    unfolded.h.values.foreach {
+      case chunk: BasicChunk if isValueSnapshot(chunk.snap) && !heldBefore(chunk.snap) && !snaps.contains(chunk.snap) =>
+        snaps += chunk.snap -> (chunk, lastNode)
+        unfoldedFrom.put(chunk, instance)
+      case _ =>
+    }
+  }
+
   def populateSnaps(state: State, node: ast.Node): Unit = {
     whenEnabled { registerParameterCopy(state, node) }
     for (chunk <- state.h.values) {
@@ -1517,9 +1597,12 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
               // Two chunks with the same snap may differ in permission amounts. On one path they are the same
               // otherwise, unless the value passes from one chunk to another: when a predicate instance is folded
               // again through another variable, or when a predicate is unfolded whose body is a single resource.
-              // The chunk that first held the value on this path stays recorded.
+              // The chunk that first held the value on this path stays recorded. If that is a chunk that only an
+              // unfolding expression unfolded (recordUnfolding), a chunk of a state now holds the value for the first
+              // time: it is not reported, because the two usually differ in the variable that they are reached by.
               val c = snaps(basicChunk.snap)._1
-              if (!(c.resourceID == basicChunk.resourceID && c.id == basicChunk.id && c.args == basicChunk.args)) {
+              if (!(c.resourceID == basicChunk.resourceID && c.id == basicChunk.id && c.args == basicChunk.args)
+                  && !unfoldedFrom.containsKey(c)) {
                 // throw new Exception("problem in populateSnaps")
                 System.out.println(c.toString + " != " + basicChunk.toString)
               }
@@ -1566,10 +1649,195 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     (removedChunks, addedChunks)
   }
 
+  /** What the path conditions `pcs` say about the terms of a permission amount: whether two terms are the same
+    * value, and which of two amounts is the smaller one. Only the equalities, inequalities and comparisons that are
+    * path conditions themselves are used, and what follows from them by the transitivity of equality and for
+    * applications of one function to arguments that they equate. This is less than the prover can show, so a
+    * question can have no answer here. */
+  private final class KnownFacts(pcs: InsertionOrderedSet[Term]) {
+    // the path conditions, and the conjuncts of those that are conjunctions
+    private lazy val facts = {
+      def conjuncts(term: Term): Seq[Term] = term match {
+        case And(terms) => terms.flatMap(conjuncts)
+        case _ => Seq(term)
+      }
+      pcs.iterator.flatMap(conjuncts).toVector
+    }
+    private lazy val equalities = facts.collect { case Equals(t0, t1) => (t0, t1) }
+    private lazy val inequalities = facts.collect { case Not(Equals(t0, t1)) => (t0, t1) }
+    // the pairs of amounts of which the first is at most the second
+    private lazy val bounds = facts.collect {
+      case PermAtMost(p0, p1) => (p0, p1)
+      case PermLess(p0, p1) => (p0, p1)
+    }
+    private val equalTerms = mutable.Map[Term, Set[Term]]()
+
+    /** The terms that the equalities equate with `term`, directly or through other terms. */
+    private def equalTo(term: Term): Set[Term] = equalTerms.getOrElseUpdate(term, {
+      @tailrec
+      def close(known: Set[Term], latest: Set[Term]): Set[Term] =
+        if (latest.isEmpty) known
+        else {
+          val further = equalities.flatMap { case (t0, t1) =>
+            (if (latest(t0)) Some(t1) else None) ++ (if (latest(t1)) Some(t0) else None)
+          }.filterNot(known).toSet
+          close(known ++ further, further)
+        }
+      close(Set(term), Set(term))
+    })
+
+    /** Whether the equalities say that the two terms are the same value. */
+    def areEqual(t0: Term, t1: Term): Boolean = t0 == t1 || equalTo(t0)(t1) || ((t0, t1) match {
+      case (App(function0, arguments0), App(function1, arguments1)) =>
+        function0 == function1 && arguments0.size == arguments1.size &&
+          arguments0.zip(arguments1).forall { case (argument0, argument1) => areEqual(argument0, argument1) }
+      case _ => false
+    })
+
+    private def areDifferent(t0: Term, t1: Term): Boolean = inequalities.exists { case (d0, d1) =>
+      (areEqual(d0, t0) && areEqual(d1, t1)) || (areEqual(d0, t1) && areEqual(d1, t0))
+    }
+
+    /** Whether `condition`, an equality or a conjunction of equalities, is known to hold. */
+    def holds(condition: Term): Boolean = condition match {
+      case True => true
+      case And(conjuncts) => conjuncts.forall(holds)
+      case Equals(t0, t1) => areEqual(t0, t1)
+      case _ => false
+    }
+
+    /** Whether `condition`, an equality or a conjunction of equalities, is known not to hold. */
+    def refutes(condition: Term): Boolean = condition match {
+      case False => true
+      case And(conjuncts) => conjuncts.exists(refutes)
+      case Equals(t0, t1) => areDifferent(t0, t1)
+      case _ => false
+    }
+
+    /** The fraction that an equality defines `amount` as, e.g. a variable of the source that is assigned one. */
+    def fraction(amount: Term): Option[Term] = amount match {
+      case _: PermLiteral => None
+      case _ => equalTo(amount).collectFirst { case literal: PermLiteral => literal }
+    }
+
+    @tailrec
+    private def isAtMost(p0: Term, p1: Term): Boolean =
+      areEqual(p0, p1) || bounds.exists { case (lower, upper) => areEqual(lower, p0) && areEqual(upper, p1) } ||
+        ((p0, p1) match {
+          case (fraction0: PermLiteral, fraction1: PermLiteral) => fraction0.literal <= fraction1.literal
+          // a part of an amount that is not negative
+          case (PermIntDiv(whole, IntLiteral(divisor)), _) =>
+            divisor >= 1 && areEqual(whole, p1) && isAtMost(NoPerm, p1)
+          case _ => false
+        })
+
+    /** The smaller one of two amounts, if it is known which one that is. */
+    def least(p0: Term, p1: Term): Option[Term] = PermMin(p0, p1) match {
+      case _: PermMin => if (isAtMost(p0, p1)) Some(p0) else if (isAtMost(p1, p0)) Some(p1) else None
+      case smaller => Some(smaller) // of two fractions, or of an amount and itself
+    }
+  }
+
+  // What the path conditions that were asked about last say: the states of a line are printed with one set of them.
+  @volatile private var latestKnownFacts: Option[(InsertionOrderedSet[Term], KnownFacts)] = None
+
+  private def knownFacts(pcs: InsertionOrderedSet[Term]): KnownFacts = latestKnownFacts match {
+    case Some((latest, facts)) if latest eq pcs => facts
+    case _ =>
+      val facts = new KnownFacts(pcs)
+      latestKnownFacts = Some((pcs, facts))
+      facts
+  }
+
+  /** Whether `term` only says that one location holds one value: it is `condition ==> v0 == v1` for the values
+    * that two chunks of one field or of one predicate hold or held, and `condition` is that the chunks are for the
+    * same location, i.e. the equality of their arguments (as far as the path conditions do not equate them
+    * anyway), with nothing else but comparisons of permission amounts. A value that several chunks hold counts
+    * for each of them. Silicon assumes this for the chunks that can be aliases of the chunk that it reads or takes
+    * from. It is printed as e.g.
+    * `(&x.f == &y.f) ==> (y.f == x.f)`, or `(p == &x.f) ==> (x.f == *p)` with a pointer. */
+  private def isSameLocationFact(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Boolean = term match {
+    case Implies(condition, Equals(v0, v1)) =>
+      // the chunks that hold a value in the heap of `state`, and the one that held it first
+      def holders(value: Term): Seq[BasicChunk] =
+        (state.h.values.collect { case chunk: BasicChunk if chunk.snap == value => chunk }.toSeq ++
+          firstHolder(value).map(_._1)).distinct
+      val conjuncts = condition match {
+        case And(terms) => terms
+        case _ => Seq(condition)
+      }
+      val equalities = conjuncts.collect { case Equals(t0, t1) => (t0, t1) }
+      lazy val known = knownFacts(pcs)
+      def areSameLocationIf(chunk0: BasicChunk, chunk1: BasicChunk): Boolean =
+        chunk0.resourceID == chunk1.resourceID && chunk0.id == chunk1.id && chunk0.args.size == chunk1.args.size && {
+          val arguments = chunk0.args.zip(chunk1.args)
+          equalities.forall { case (t0, t1) =>
+            arguments.exists { case (argument0, argument1) =>
+              (known.areEqual(t0, argument0) && known.areEqual(t1, argument1)) ||
+                (known.areEqual(t0, argument1) && known.areEqual(t1, argument0))
+            }
+          }
+        }
+      equalities.nonEmpty &&
+        conjuncts.forall {
+          case Equals(_, _) | PermLess(_, _) | PermAtMost(_, _) => true
+          case _ => false
+        } &&
+        holders(v0).exists(chunk0 => holders(v1).exists(areSameLocationIf(chunk0, _)))
+    case _ => false
+  }
+
+  /** The permission amount `amount` of a chunk, with the amounts written out that Silicon has names of its own for.
+    * When Silicon takes a part of the permission to a chunk, and the terms alone do not tell that the chunk is the
+    * one to take from, the amount that it took is a macro ([[addMacro]]) for `the chunk is that one ? the smaller one
+    * of what the chunk has and what is needed : none`, and the chunk has its amount less the macro.
+    *
+    * A macro is replaced by what it stands for on the path with the conditions `pcs`, if they decide that
+    * ([[KnownFacts]]): whether the chunk is that one, and which of the two amounts is the smaller one, for which an
+    * amount that they define as a fraction counts as that fraction. The sums, differences and products around the
+    * macro are built again, which calculates with the fractions among them: the whole permission from which a half
+    * was taken and to which a half was added is the whole permission. A macro that the path conditions do not decide
+    * stays as it is, and so does an amount without a macro. */
+  private def writtenOut(amount: Term, pcs: InsertionOrderedSet[Term]): Term = {
+    lazy val known = knownFacts(pcs)
+    def isMacro(term: Term): Boolean = term match {
+      case application: App => macros().contains(application)
+      case _ => false
+    }
+    // `amount`, a part of what a macro stands for, without conditions, minima and macros, if they are all decided
+    def decided(amount: Term): Option[Term] = amount match {
+      case taken: App if isMacro(taken) => decided(macros()(taken))
+      case Ite(condition, p0, p1) =>
+        if (known.holds(condition)) decided(p0) else if (known.refutes(condition)) decided(p1) else None
+      case PermMin(p0, p1) => for (d0 <- decided(p0); d1 <- decided(p1); smaller <- known.least(d0, d1)) yield smaller
+      case PermPlus(p0, p1) => for (d0 <- decided(p0); d1 <- decided(p1)) yield PermPlus(d0, d1)
+      case PermMinus(p0, p1) => for (d0 <- decided(p0); d1 <- decided(p1)) yield PermMinus(d0, d1)
+      case PermTimes(p0, p1) => for (d0 <- decided(p0); d1 <- decided(p1)) yield PermTimes(d0, d1)
+      case IntPermTimes(factor, p) => decided(p).map(IntPermTimes(factor, _))
+      case PermIntDiv(p, divisor) => decided(p).map(PermIntDiv(_, divisor))
+      case PermPermDiv(p0, p1) => for (d0 <- decided(p0); d1 <- decided(p1)) yield PermPermDiv(d0, d1)
+      case _ => Some(known.fraction(amount).getOrElse(amount))
+    }
+    def written(amount: Term): Term = amount match {
+      case taken: App if isMacro(taken) => decided(taken).getOrElse(taken)
+      case PermPlus(p0, p1) => PermPlus(written(p0), written(p1))
+      case PermMinus(p0, p1) => PermMinus(written(p0), written(p1))
+      case PermTimes(p0, p1) => PermTimes(written(p0), written(p1))
+      case IntPermTimes(factor, p) => IntPermTimes(factor, written(p))
+      case PermIntDiv(p, divisor) => PermIntDiv(written(p), divisor)
+      case PermPermDiv(p0, p1) => PermPermDiv(written(p0), written(p1))
+      case PermMin(p0, p1) => PermMin(written(p0), written(p1))
+      case Ite(condition, p0, p1) => Ite(condition, written(p0), written(p1))
+      case _ => amount
+    }
+    if (macros().isEmpty || !amount.existsDefined { case term if isMacro(term) => }) amount else written(amount)
+  }
+
   /** The chunks as permissions. The permission to a location is written with a pointer to the location, as in the
     * source: `acc(&x)` for a variable, `acc(&n.f)` for a field of a struct, and `acc(p)` for the target of the
     * pointer `p` ([[pointerTo]]). A chunk of a field for which the source has no expression is `acc({receiver}#field)`,
-    * and an instance of a predicate is `P(...)`. Any other amount than a full permission is added: `acc(p, 1/2)`. */
+    * and an instance of a predicate is `P(...)`. Any other amount than a full permission is added: `acc(p, 1/2)`,
+    * with the amounts written out that Silicon has names of its own for ([[writtenOut]]). */
   def formatChunks(chunks: Seq[Chunk], state: State, pcs: InsertionOrderedSet[Term]): Seq[String] = {
     chunks.map {
       case basicChunk: BasicChunk =>
@@ -1578,13 +1846,14 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
             formatFieldLocation(basicChunk, state, pcs).map(pointerTo).getOrElse(formatEncodedField(basicChunk))
           case _ => formatBasicChunk(basicChunk, state, pcs)
         }
-        if (basicChunk.perm == FullPerm) {
+        val amount = writtenOut(basicChunk.perm, pcs)
+        if (amount == FullPerm) {
           basicChunk.resourceID match {
             case FieldID => "acc(" + accessed + ")"
             case PredicateID => accessed
           }
         } else {
-          "acc(" + accessed + ", " + formatTerm(basicChunk.perm, state, pcs) + ")"
+          "acc(" + accessed + ", " + formatTerm(amount, state, pcs) + ")"
         }
       case _ => "\u22A5"
     }
@@ -1639,7 +1908,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
 
   def formatPCs(previousPCs: InsertionOrderedSet[Term], currentPCs: InsertionOrderedSet[Term], state: State): Seq[String] = {
     val addedPCs = for (aPC <- currentPCs if !previousPCs.contains(aPC)) yield aPC
-    addedPCs.filter(isPCVisible(_, state, currentPCs)).map(formatTerm(_, state, currentPCs)).toSeq
+    addedPCs.filter(pc => isPCVisible(pc, state, currentPCs) && !isSameLocationFact(pc, state, currentPCs))
+      .map(formatTerm(_, state, currentPCs)).toSeq
   }
 
   import SourceAnnotation._
@@ -1660,6 +1930,11 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * `acc(&x)` for a variable whose address the encoding has. In a path condition, the location itself (`n.f`, `*p`,
     * `x`) stands for the value that it holds, and its address is `&location`. Other chunks of fields are shown by
     * their encoding, as `acc({receiver}#field)`.
+    *
+    * A chunk with another amount than the whole permission has the amount as a second argument: `acc(&n.f, 1/2)`.
+    * If Silicon took a part of the permission to a chunk without telling by the terms alone that the chunk is the
+    * one to take from, it has a name of its own for the amount that it took. The amount that is left is calculated
+    * if the path conditions decide what was taken ([[writtenOut]]), and is shown with that name otherwise.
     *
     * An instance of a predicate and an application of a function are written as the source applies them:
     * `name(arguments)`, or `receiver.name(arguments)` if the front end reports that the first argument is a receiver
@@ -1682,7 +1957,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * Not all added path conditions are shown: those that are not printed as source code are left out, i.e. those
     * with a term that the formatters mark as not printable, with an encoded name of the Viper program or of
     * Silicon, with `old(x)`, or with a name that [[auxiliaryAssigns]] defines by such text. So are those that are
-    * printed as the comparison of a text with itself. The heap is always shown completely.
+    * printed as the comparison of a text with itself, and those that only say that one location holds one value,
+    * e.g. `(&x.f == &y.f) ==> (y.f == x.f)` ([[isSameLocationFact]]). The heap is always shown completely.
     *
     * If the symbolic execution reaches a line on several paths, e.g. after it branched to unfold or fold a
     * predicate, the states of the paths are guarded by the condition of the branch point at which the paths part:
@@ -1696,6 +1972,9 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * A function that reads the heap has such a name for its value in an earlier heap, `name = f(arguments)` at the
     * line after which the heap first held what the function read ([[earlierHeap]]): in a state, `f(arguments)`
     * itself is always the value in the heap of that state.
+    * A value that no chunk of a state held, because only an `unfolding` expression looked at it in an instance of a
+    * predicate, is named after its location in the instance, `name = unfolding P(arguments) in location`, at the
+    * line after which the heap first held the instance with that content ([[recordUnfolding]]).
     * The definition of a name is left out if no state that is shown uses the name, and no definition that is added.
     *
     * No line is added or removed, so the result can be annotated again with the log of another member.
@@ -1984,6 +2263,9 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     snapsAtBranchPoint.clear()
     snapsOfEarlierBranches.clear()
     snapsAtRecord.clear()
+    unfoldedFrom.clear()
+    latestKnownFacts = None
+    lastNode = member
     freshTerms.clear()
     functionApps.clear()
     variableNames.clear()

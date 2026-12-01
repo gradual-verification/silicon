@@ -764,6 +764,9 @@ object evaluator extends EvaluationRules {
                             constrainableARPs = s1.constrainableARPs)
                             .decCycleCounter(predicate)
                           val s10 = v5.stateConsolidator(s9).consolidateOptionally(s9, v5)
+                          // The chunks that the predicate is unfolded into only exist until the body is evaluated: the log
+                          // records them, to have names for the values that the path conditions keep facts about.
+                          v5.symbExLog.recordUnfolding(s4, predicate.name, tArgs, tPerm, snap.get, s10)
                           eval(s10, eIn, pve, v5)((s9, t9, e9, v9) => QB(s9, (t9, e9), v9))
                         })
                       } else {
@@ -776,6 +779,9 @@ object evaluator extends EvaluationRules {
                                            constrainableARPs = s1.constrainableARPs)
                                      .decCycleCounter(predicate)
                           val s10 = v5.stateConsolidator(s9).consolidateOptionally(s9, v5)
+                          // The chunks that the predicate is unfolded into only exist until the body is evaluated: the log
+                          // records them, to have names for the values that the path conditions keep facts about.
+                          v5.symbExLog.recordUnfolding(s4, predicate.name, tArgs, tPerm, snap.get, s10)
                           eval(s10, eIn, pve, v5)((s9, t9, e9, v9) => QB(s9, (t9, e9), v9))})
                       }
                     })
