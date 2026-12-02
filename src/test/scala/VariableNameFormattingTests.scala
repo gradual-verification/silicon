@@ -156,10 +156,10 @@ class VariableNameFormattingTests extends AnyFunSuite {
     val plain = Var(Identifier(variable.name), sorts.Int, false)
     val quantified = Quantification(Forall, Seq(suffixed), True, Nil)
 
-    assert(logger.formatQVar(suffixed) == "index Int")
-    assert(logger.formatQVar(plain) == "index Int")
+    assert(logger.formatQVar(suffixed) == "index int")
+    assert(logger.formatQVar(plain) == "index int")
     assert(logger.formatTerm(plain, state(), noPcs) == "index")
-    assert(logger.formatTerm(quantified, state(), noPcs) == "forall index Int :: (true)")
+    assert(logger.formatTerm(quantified, state(), noPcs) == "forall index int :: (true)")
   }
 
   test("store bindings sharing a symbolic term retain distinct source names") {

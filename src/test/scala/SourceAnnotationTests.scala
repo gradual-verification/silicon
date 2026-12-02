@@ -435,10 +435,13 @@ class SourceAnnotationTests extends AnyFunSuite {
     val f = new Fixture
     // the length of a slice in Gobra's encoding, which is printed by the name of Silicon's symbol: slen[Int](y)
     val sliceLength = App(DomainFun(Identifier("slen[Int]"), Seq(sorts.Ref), sorts.Int), Seq(yValue))
+    // the address of the first field of the struct that y points to, whose name is not known: &y.#0
+    val firstField = App(DomainFun(Identifier("ShStructget0of2[Ref]"), Seq(sorts.Ref), sorts.Ref), Seq(yValue))
     f.log(after(assignment(2), state(1, predicate("P")),
       PermLess(NoPerm, readPermission),      // a term that is marked as not printable
       Less(xValue(1), sliceLength),          // an encoded name
       Greater(xValue(0), IntLiteral(0)),     // old(x): an earlier value of x that has no name
+      Not(BuiltinEquals(firstField, Null)),  // a field that is selected by its position
       BuiltinEquals(xValue(1), IntLiteral(1))))
 
     assert(f.annotated(source)(1) == "\tx = 1 // {heap: [P(y)], pcs_added: [(x == 1)]}")

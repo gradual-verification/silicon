@@ -672,6 +672,8 @@ object quantifiedChunkSupporter extends QuantifiedChunkSupport {
     val additionalSmArgs = s.packagingWandSnapshots.map(_._1) ++ s.relevantQuantifiedVariables(arguments).map(_._1)
     val sm = freshSnapshotMap(s, resource, additionalSmArgs, v)
     val smValueDef = BuiltinEquals(ResourceLookup(resource, sm, arguments, s.program), value)
+    // the log prints the value as the location while the location's chunk has the map
+    v.symbExLog.recordSingletonValue(value, resource, sm, arguments)
 
     (sm, smValueDef)
   }
@@ -754,6 +756,8 @@ object quantifiedChunkSupporter extends QuantifiedChunkSupport {
       }
 
     emitSnapshotMapDefinition(s, smDef, v, optQVarsInstantiations)
+    // the log prints a value that is read from the map as the location if the chunks are still in the heap
+    v.symbExLog.recordSummary(smDef.sm, resource, relevantChunks)
 
     (smDef, smCache)
   }

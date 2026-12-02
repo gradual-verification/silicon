@@ -20,16 +20,17 @@ import viper.silicon.logger.renderer.SimpleTreeRenderer
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.state.BasicChunk
 import viper.silicon.state.BasicChunkIdentifier
-import viper.silicon.state.Heap
+import viper.silicon.state.QuantifiedBasicChunk
+import viper.silicon.state.QuantifiedFieldChunk
 import viper.silicon.state.Identifier
 import viper.silicon.state.State
 import viper.silicon.state.SimpleIdentifier
 import viper.silicon.state.SuffixedIdentifier
 import viper.silicon.state.terms._
-import viper.silicon.{Config, Map, Stack}
+import viper.silicon.state.terms.predef.`?r`
+import viper.silicon.{Config, Map}
 import viper.silver.ast
-import viper.silver.ast.{Exp, Member, Positioned, TranslatedPosition}
-import viper.silver.verifier.VerificationError
+import viper.silver.ast.{Exp, Member, TranslatedPosition}
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.elidable
@@ -208,9 +209,9 @@ import scala.util.{Failure, Success, Try}
 /** How a front end describes an error record in the JSON log (message and, if known, source position). */
 case class JsonError(message: String, line: Option[Int] = None, column: Option[Int] = None)
 
-/** What a domain function denotes in a front end's encoding of an algebraic datatype (ADT) as a domain, as reported
-  * by [[SymbExLogger.domainFunctionRole]], so that terms applying it can be printed in the front end's syntax.
-  * Clause and field names are source names. */
+/** What a domain function denotes in a front end's encoding of an algebraic datatype (ADT), or of slices and arrays,
+  * as a domain, as reported by [[SymbExLogger.domainFunctionRole]], so that terms applying it can be printed in the
+  * front end's syntax. Clause and field names are source names. */
 sealed trait DomainFunctionRole
 
 object DomainFunctionRole {
@@ -228,6 +229,45 @@ object DomainFunctionRole {
   case object Rank extends DomainFunctionRole
   /** The default (zero) value of the datatype. */
   case object Default extends DomainFunctionRole
+  /** The length of a slice, or of an array whose elements are in the heap: `len(value)`. */
+  case object Length extends DomainFunctionRole
+  /** The capacity of a slice: `cap(value)`. */
+  case object Capacity extends DomainFunctionRole
+  /** The array whose elements a slice consists of. It has no syntax of its own: an element of the slice is written
+    * with the slice ([[ArrayElement]]). */
+  case object SliceArray extends DomainFunctionRole
+  /** The index in its array ([[SliceArray]]) of the first element of a slice. It has no syntax of its own either. */
+  case object SliceOffset extends DomainFunctionRole
+  /** The location of an element of an array whose elements are in the heap, from the array and an index. The
+    * location of element `i` of a slice `s` is the one with `s`'s offset plus `i` ([[FunctionRole.Sum]]) in `s`'s
+    * array: it is written `s[i]`, as an element of an array that a pointer points to ([[FunctionRole.PointedArray]])
+    * is, and it is the value that a field of a [[SymbExLogger.isPointerTarget pointer target]] holds there. */
+  case object ArrayElement extends DomainFunctionRole
+}
+
+/** What a function of the Viper program denotes in a front end's encoding, as reported by
+  * [[SymbExLogger.functionRole]]: a function that the source does not have, with which e.g. Gobra encodes slices
+  * and arrays, so that terms applying it can be printed in the front end's syntax. */
+sealed trait FunctionRole
+
+object FunctionRole {
+  /** The sum of the two arguments: `(left + right)`. */
+  case object Sum extends FunctionRole
+  /** The array whose elements are in the heap that the argument, a pointer to the array, points to. It has no
+    * syntax of its own: the elements and the length of the array are written with the pointer, as Go allows,
+    * e.g. `p[i]` and `len(p)`, and `a[i]` for the pointer `&a`. */
+  case object PointedArray extends FunctionRole
+  /** The elements of the argument, an array value, as a sequence: `seq(array)`. An element and the length of the
+    * sequence are those of the array, `array[i]` and `len(array)`. */
+  case object ArrayElements extends FunctionRole
+  /** The elements of the argument, a slice, as a sequence: `seq(slice)`. */
+  case object SliceElements extends FunctionRole
+  /** A slice of the first argument, a slice or an array that a pointer points to ([[PointedArray]]), from the
+    * second argument up to the third, with the capacity up to the fourth if there is one: `s[low:high]`, or
+    * `s[low:high:max]`. */
+  case object Slicing extends FunctionRole
+  /** The value `nil`, e.g. of a slice type. */
+  case object NilValue extends FunctionRole
 }
 
 /** What a node of the Viper program has of the variable of the source that it stands for, as reported by
@@ -300,10 +340,19 @@ case object SymbExLogger {
 
   var sourceNameFinder: Option[ast.Node => Option[String]] = None
 
+  /** Set by a front end whose source declares the types of variables: the type of the variable of the source that a
+    * node of the Viper program declares, as the source writes it, e.g. `int32` for the declaration of the variable
+    * of a quantifier `forall i int32 :: ...`. The log writes the variables of quantifiers with it. */
+  var sourceTypeFinder: Option[ast.Node => Option[String]] = None
+
   /** Set by a front end that encodes algebraic datatypes as domains: what a domain function declaration denotes
     * in that encoding, if anything, in the source of the member whose log is printed. Names can depend on that
     * member, e.g. a constructor of a datatype from another package is qualified as the member's file imports it. */
   var domainFunctionRole: Option[(ast.DomainFunc, ast.Member) => Option[DomainFunctionRole]] = None
+
+  /** Set by a front end that encodes parts of its source with functions of the Viper program that the source does
+    * not have, e.g. Gobra slices and arrays: what such a function declaration denotes, if anything. */
+  var functionRole: Option[ast.Function => Option[FunctionRole]] = None
 
   /** Set by a front end that does not encode every variable of the source as a local variable with its value:
     * what a node of the Viper program has of the variable of the source that it stands for and is named after
@@ -687,6 +736,21 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * is evaluated, but the path conditions keep what the body of the predicate says about the value that it holds.
     * The chunks are told by their identity: an equal chunk can be in a state of another path, where an `unfold`
     * statement unfolded the instance. */
+  /** The first chunk of a quantified field that held a field value function, i.e. the values of the field at the
+    * locations that the chunk is for ([[recordQuantifiedChunk]]). Silicon reads the field from this function where
+    * the field has a single chunk, and a chunk that it takes permission from keeps its function: the chunk that
+    * held the function first is the one for the most locations. */
+  private val valueMapHolders = TrieMap[Term, QuantifiedFieldChunk]()
+  /** The node after which a chunk of a quantified field was first held on the symbolic execution, and the number
+    * of the record, which orders the records. */
+  private val quantifiedChunkFirstHeld = TrieMap[QuantifiedFieldChunk, (ast.Node, Int)]()
+  private val quantifiedChunkRecords = new AtomicInteger()
+  /** The chunks of a quantified field that a field value function summarises ([[recordSummary]]): Silicon reads a
+    * field that has several chunks from such a function. */
+  private val summaries = TrieMap[Term, Seq[QuantifiedFieldChunk]]()
+  /** The values that Silicon stored at a single location of a quantified field, e.g. by an assignment
+    * ([[recordSingletonValue]]), with the field, the field value function of the location's chunk, and the location. */
+  private val singletonValues = TrieMap[Term, (String, Term, Term)]()
   private val unfoldedFrom =
     java.util.Collections.synchronizedMap(new java.util.IdentityHashMap[BasicChunk, BasicChunk]())
   /** The node that the symbolic execution has reached: the statement that is executed, or the one that was executed
@@ -700,6 +764,9 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   val functionApps: mutable.Map[Term, ast.Node] = TrieMap[Term, ast.Node]()
   // Names belong to bindings: several variables may denote the same symbolic term.
   val variableNames: mutable.Map[String, String] = TrieMap[String, String]()
+  /** The types of the source of the variables that a front end reports ([[SymbExLogger.sourceTypeFinder]]), by the
+    * encoded names of the variables. */
+  private val variableTypes = TrieMap[String, String]()
   // What the results of the member that have no name in the source are called, by their encoded names
   // (registerUnnamedResults).
   private val unnamedResults = TrieMap[String, String]()
@@ -887,6 +954,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       finder <- SymbExLogger.sourceNameFinder
       sourceName <- finder(node)
     } variableNames.update(encodedName, sourceName)
+    for {
+      finder <- SymbExLogger.sourceTypeFinder
+      sourceType <- finder(node)
+    } variableTypes.update(encodedName, sourceType)
     if (SymbExLogger.variableRole.flatMap(_(node)).contains(VariableRole.Address)) {
       addressVariables.update(encodedName, ())
     }
@@ -1068,9 +1139,71 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
 
   def formatQVar(v: Var): String =
     v match {
-      case Var(SuffixedIdentifier(prefix, _, _), sort, _) => variableName(prefix.name) + " " + sort.toString
-      case _ => variableName(v.id.name) + " " + v.sort.toString
+      case Var(SuffixedIdentifier(prefix, _, _), _, _) => boundVariableName(prefix.name) + " " + boundVariableType(v)
+      case _ => boundVariableName(v.id.name) + " " + boundVariableType(v)
     }
+
+  /** The type of a variable that a quantifier binds, as the source writes it: the type that the front end reports
+    * for its declaration ([[SymbExLogger.sourceTypeFinder]]), or else the type of Gobra for its sort
+    * ([[sourceType]]), e.g. for a variable of a quantifier that the encoding adds. */
+  private def boundVariableType(variable: Var): String = {
+    val encodedName = variable.id match {
+      case SuffixedIdentifier(prefix, _, _) => prefix.name
+      case identifier => identifier.name
+    }
+    variableTypes.getOrElse(encodedName, sourceType(variable.sort))
+  }
+
+  /** The type of Gobra for a sort of Silicon: `int` for integers, which Gobra encodes as integers of any size,
+    * `bool`, `perm`, and the ghost collections `seq[T]`, `set[T]`, `mset[T]` and `dict[K]V`. Other sorts, e.g. of
+    * domains or references, which are not one type of the source, as their name in Silicon. */
+  private def sourceType(sort: Sort): String = sort match {
+    case sorts.Int => "int"
+    case sorts.Bool => "bool"
+    case sorts.Perm => "perm"
+    case sorts.Seq(elements) => "seq[" + sourceType(elements) + "]"
+    case sorts.Set(elements) => "set[" + sourceType(elements) + "]"
+    case sorts.Multiset(elements) => "mset[" + sourceType(elements) + "]"
+    case sorts.Map(keys, values) => "dict[" + sourceType(keys) + "]" + sourceType(values)
+    case _ => sort.toString
+  }
+
+  /** The name of a variable that a quantifier binds. A temporary of the encoding ([[SymbExLogger.isTemporaryName]])
+    * keeps its encoded name: the front end names it after the node of the source that it was generated for, e.g.
+    * Gobra a quantifier over the indices of an array `a` after `a`, which would print `forall a :: ... a[a]`. Such
+    * a quantifier is the encoding's and not the source's, and the path conditions with it are left out. */
+  private def boundVariableName(encodedName: String): String =
+    if (SymbExLogger.isTemporaryName(encodedName)) encodedName else variableName(encodedName)
+
+  // the numbers of the placeholders for the variables that quantifiers bind ([[boundPlaceholders]])
+  private val boundPlaceholderNumbers = new AtomicInteger(900000)
+
+  /** Placeholders for the variables that a quantifier binds, while the quantifier is printed: temporaries of the
+    * encoding, which are printed as they are named ([[boundVariableName]]), each with a name that nothing else has,
+    * also not the placeholders of a quantifier that is printed inside or around this one. */
+  private def boundPlaceholders(variables: Seq[Var]): Seq[Var] =
+    variables.map(variable => Var(SimpleIdentifier("fn$$" + boundPlaceholderNumbers.getAndIncrement()), variable.sort, false))
+
+  /** `text`, which a quantifier that binds `variables` has as its body, with them written as `placeholders`, with
+    * names for the variables: the name that `preferred` gives a variable, or that name with a number appended if
+    * the text has the name for something else, or an earlier variable of the quantifier has it, so that no name in
+    * the quantifier stands for two things. Returns the declarations of the variables, `name Sort`, and the text with
+    * their names. */
+  private def namedBoundVariables(text: String, variables: Seq[Var], placeholders: Seq[Var], preferred: Var => String)
+                                 : (Seq[String], String) = {
+    val taken = mutable.Set[String]() ++= identifier.findAllIn(text)
+    val names = variables.map { variable =>
+      val name = preferred(variable)
+      val unique = (Iterator.single(name) ++ Iterator.from(0).map(name + _)).find(!taken.contains(_)).get
+      taken += unique
+      unique
+    }
+    val named = placeholders.zip(names).foldLeft(text) { case (written, (placeholder, name)) =>
+      written.replaceAll(java.util.regex.Pattern.quote(placeholder.id.name) + "(?!\\d)",
+        java.util.regex.Matcher.quoteReplacement(name))
+    }
+    (names.zip(variables).map { case (name, variable) => name + " " + boundVariableType(variable) }, named)
+  }
 
   /** Gobra's encoding assigns through temporary variables that do not occur in the source program
     * ([[SymbExLogger.isFreshNameVar]], [[SymbExLogger.isBigNVar]]), e.g. `N0 := fn$$0; p := N0`, and every
@@ -1251,12 +1384,15 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         formatTerm(copyOf(term, pcs).get, state, pcs)
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" =>
         // field of a struct, opaque snappy that came from the precondition
-        formatHeldValue(term, state, pcs)(notHeld(term))
+        formatHeldValue(term, state, pcs)(formatSingletonValue(term, state, pcs).getOrElse(notHeld(term)))
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name.contains("$") && !prefix.name.startsWith("fn$$") =>
         // field of a struct if it has been re-assigned
         formatHeldValue(term, state, pcs) {
-          // this should never happen but keep it just in case
-          "\uD83D\uDC09" + term.toString + "\uD83D\uDC09" // HIC SUNT DRACONES
+          // a value that an assignment stored at a location of a quantified field, e.g. at an element of a slice
+          formatSingletonValue(term, state, pcs).getOrElse {
+            // this should never happen but keep it just in case
+            "\uD83D\uDC09" + term.toString + "\uD83D\uDC09" // HIC SUNT DRACONES
+          }
         }
       case Var(SuffixedIdentifier(prefix, _, _), _, _) =>
         // variable access
@@ -1297,7 +1433,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
             "old(" + variableExpression(prefix.name) + ")" // TODO: find better notation
           }
         }
-      case v: Var => variableName(v.id.name)
+      case v: Var => boundVariableName(v.id.name) // a variable that a quantifier binds (see the Quantification case)
+      case Lookup(field, valueMap, at) =>
+        // the value of a quantified field at a location
+        formatQuantifiedFieldValue(term, field, valueMap, at, state, pcs)
       case SortWrapper(_, _) =>
         // field of a struct, SortWrapper wraps First and Second snapshots
         formatHeldValue(term, state, pcs)(notHeld(term))
@@ -1327,16 +1466,22 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
           case (Some(VariableRole.Address), Some(variable)) => addressOf(variable.name)
           case _ =>
             // the first argument is the snapshot of the function's precondition
-            val application =
-              formatApplication(member.getOrElse(SourceMember(id.name, hasReceiver = false)), args.drop(1), state, pcs)
+            val application = formatEncodingFunction(term, args.drop(1), state, pcs).getOrElse(
+              formatApplication(member.getOrElse(SourceMember(id.name, hasReceiver = false)), args.drop(1), state, pcs))
             // A variable that a quantifier binds has no value outside of the quantifier, so an application to it
             // cannot be given a name there.
             val hasBoundVariable = args.exists(_.existsDefined { case Var(_: SimpleIdentifier, _, _) => })
-            args.headOption.filterNot(_ => hasBoundVariable).flatMap(earlierHeap(_, state)) match {
-              // The function is applied in an earlier heap, in which it can have another value than in the heap
-              // of `state`: like an earlier value of a variable or a field, it gets a name of its own.
-              case Some(node) => toVarWithPosition(application, node)
-              case None => application
+            args.headOption.flatMap(earlierQuantifiedHeap(_, state)) match {
+              // applied in an earlier heap to quantified permissions
+              case Some(Some(node)) if !hasBoundVariable => toVarWithPosition(application, node)
+              case Some(_) => "\uD83E\uDD81" + term.toString + "\uD83E\uDD81" // HIC SUNT LEONES
+              case None =>
+                args.headOption.filterNot(_ => hasBoundVariable).flatMap(earlierHeap(_, state)) match {
+                  // The function is applied in an earlier heap, in which it can have another value than in the
+                  // heap of `state`: like an earlier value of a variable or a field, it gets a name of its own.
+                  case Some(node) => toVarWithPosition(application, node)
+                  case None => application
+                }
             }
         }
       case App(DomainFun(pair, _, _), Seq(Null, App(DomainFun(nilType, _, _), Seq())))
@@ -1357,17 +1502,25 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         formatTerm(dynamicType, state, pcs)
       case App(DomainFun(id, argSorts, resultSort), args) =>
         // the getter of a field of a shared struct is the address of the field: its value is what the heap holds
-        formatStructField(term, state, pcs).map(addressOf).orElse(formatAdtFunction(term, state, pcs)).getOrElse {
+        formatStructField(term, state, pcs).map(addressOf)
+          .orElse(formatAdtFunction(term, state, pcs))
+          .orElse(formatCollectionFunction(term, state, pcs))
+          .getOrElse {
           id.name + "(" + args.map(formatTerm(_, state, pcs)).mkString(", ") + ")"
         }
       case Quantification(Forall, vars, body, trigger, name, isGlobal, weight) =>
-        // Bound variables are not in the store, so the Var case below would print them like earlier
-        // versions (`old(i)`, or `in(i)` in a loop); rename them to plain identifiers with their source name.
-        val bound = vars.map {
-          case Var(SuffixedIdentifier(prefix, _, _), sort, isWildcard) => Var(SimpleIdentifier(prefix.name), sort, isWildcard)
-          case v => v
-        }
-        "forall " + vars.map(formatQVar).mkString(", ") + " :: (" + formatTerm(body.replace(vars, bound), state, pcs) + ")"
+        // Bound variables are not in the store, so the Var case below would print them like earlier versions
+        // (`old(i)`, or `in(i)` in a loop). They are printed as placeholders first, and then get their name of the
+        // source ([[boundVariableName]]), with a number appended if the body has that name for something else:
+        // e.g. a callee's postcondition `forall i :: ... rest[i]` with the caller's `xs[i:]` for `rest` is
+        // `forall i0 Int :: (... ((xs)[i:])[i0])`, where `i` is the caller's.
+        val placeholders = boundPlaceholders(vars)
+        val (declarations, named) =
+          namedBoundVariables(formatTerm(body.replace(vars, placeholders), state, pcs), vars, placeholders, {
+            case Var(SuffixedIdentifier(prefix, _, _), _, _) => boundVariableName(prefix.name)
+            case variable => boundVariableName(variable.id.name)
+          })
+        "forall " + declarations.mkString(", ") + " :: (" + named + ")"
       case Plus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " + " + formatTerm(p1, state, pcs) + ")"
       case Minus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " - " + formatTerm(p1, state, pcs) + ")"
       case Times(p0, p1) => "(" + formatTerm(p0, state, pcs) + " * " + formatTerm(p1, state, pcs) + ")"
@@ -1380,6 +1533,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         formatTerm(value, state, pcs) + ".is" + clause
       case Not(equality: BuiltinEquals) if adtDiscriminator(equality, state).isDefined =>
         "(!" + formatTerm(equality, state, pcs) + ")" // before the != sugar below
+      case BuiltinEquals(Lookup(field0, _, at0), Lookup(field1, _, at1)) if field0 == field1 && at0 == at1 =>
+        // Silicon relates the field value functions of its chunks at a location, e.g. a summary to a chunk: both
+        // are the location's value, and the equation says nothing that the source can write
+        "\uD83E\uDD81" + term.toString + "\uD83E\uDD81" // HIC SUNT LEONES
       case BuiltinEquals(p0, p1) =>
         val (left, right) = formatCompared(p0, p1, state, pcs)
         "(" + left + " == " + right + ")"
@@ -1410,18 +1567,31 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case SeqAppend(p0, p1) => "(" + formatTerm(p0, state, pcs) + " ++ " + formatTerm(p1, state, pcs) + ")"
       case SeqDrop(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + ":]"
       case SeqTake(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[:" + formatTerm(p1, state, pcs) + "]"
+      case SeqLength(elements) if arrayOfElements(elements, state).isDefined =>
+        // the length of an array value, whose elements the encoding has as a sequence
+        "len(" + formatTerm(arrayOfElements(elements, state).get, state, pcs) + ")"
+      case SeqAt(elements, index) if arrayOfElements(elements, state).isDefined =>
+        // an element of an array value
+        formatOperand(arrayOfElements(elements, state).get, state, pcs) + "[" + formatTerm(index, state, pcs) + "]"
       case SeqLength(p) => "len(" + formatTerm(p, state, pcs) + ")"
       case SeqAt(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + "]"
+      case SeqUpdate(p0, p1, p2) =>
+        // Gobra's update of a sequence, `s[i = v]`
+        "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + " = " + formatTerm(p2, state, pcs) + "]"
       case SeqIn(p0, p1) => "(" + formatTerm(p1, state, pcs) + " elem " + formatTerm(p0, state, pcs) + ")"
+      case App(taken: Macro, _) =>
+        // An amount that Silicon took from a chunk and that is not written out ([[writtenOut]]): its name, without
+        // its arguments, e.g. the encoded location of a quantified chunk that it was taken at.
+        "\uD83E\uDD81" + taken.id.name + "\uD83E\uDD81" // HIC SUNT LEONES
       case _ => "\uD83E\uDD81" + term.toString + "\uD83E\uDD81" // HIC SUNT LEONES
     }
 
   private val ShStructPattern = """ShStructget(\d+)of(\d+)(.*)""".r
 
-  /** What a domain function denotes in a front end's encoding of ADTs ([[SymbExLogger.domainFunctionRole]]), in
-    * the source of this logger's member. Silicon names the symbol of a domain function after its declaration and
-    * its result sort, e.g. `X_tag[Int]`. */
-  private def adtFunctionRole(function: DomainFun, state: State): Option[DomainFunctionRole] =
+  /** What a domain function denotes in a front end's encoding of ADTs, slices or arrays
+    * ([[SymbExLogger.domainFunctionRole]]), in the source of this logger's member. Silicon names the symbol of a
+    * domain function after its declaration and its result sort, e.g. `X_tag[Int]`. */
+  private def domainFunctionRoleOf(function: DomainFun, state: State): Option[DomainFunctionRole] =
     for {
       roleOf <- SymbExLogger.domainFunctionRole
       name = function.id.name.stripSuffix(s"[${function.resultSort}]")
@@ -1434,7 +1604,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   private def adtDiscriminator(equality: BuiltinEquals, state: State): Option[(Term, String)] = {
     def discriminator(tag: Term, clauseTag: Term): Option[(Term, String)] = (tag, clauseTag) match {
       case (App(tagFunction: DomainFun, Seq(value)), App(clauseTagFunction: DomainFun, Seq())) =>
-        (adtFunctionRole(tagFunction, state), adtFunctionRole(clauseTagFunction, state)) match {
+        (domainFunctionRoleOf(tagFunction, state), domainFunctionRoleOf(clauseTagFunction, state)) match {
           case (Some(DomainFunctionRole.Tag), Some(DomainFunctionRole.ClauseTag(clause))) => Some((value, clause))
           case _ => None
         }
@@ -1449,7 +1619,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * JSON log leaves out the terms that mention them. */
   private def formatAdtFunction(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] = term match {
     case App(function: DomainFun, args) =>
-      adtFunctionRole(function, state).flatMap { role =>
+      domainFunctionRoleOf(function, state).flatMap { role =>
         (role, args) match {
           case (DomainFunctionRole.Constructor(clause, fields), _) =>
             val values = args.map(formatTerm(_, state, pcs))
@@ -1466,6 +1636,125 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       }
     case _ => None
   }
+
+  /** What the function of the Viper program that `application` applies denotes in a front end's encoding, e.g. of
+    * slices and arrays ([[SymbExLogger.functionRole]]). A function can be applied by its limited version, which
+    * denotes the same. */
+  private def functionRoleOf(application: Term, state: State): Option[FunctionRole] = application match {
+    case App(function: HeapDepFun, _) =>
+      for {
+        roleOf <- SymbExLogger.functionRole
+        name = functionApps.get(application).collect { case call: ast.FuncApp => call.funcname }
+          .getOrElse(function.id.name.stripSuffix("%limited"))
+        declaration <- state.program.findFunctionOptionally(name)
+        role <- roleOf(declaration)
+      } yield role
+    case _ => None
+  }
+
+  /** The arguments of `term` if it applies a function of the Viper program that denotes `role`
+    * ([[functionRoleOf]]), without the first one, which is the snapshot of the function's precondition. */
+  private def argumentsOf(term: Term, role: FunctionRole, state: State): Option[Seq[Term]] = term match {
+    case App(_: HeapDepFun, arguments) if functionRoleOf(term, state).contains(role) => Some(arguments.drop(1))
+    case _ => None
+  }
+
+  /** The arguments of `term` if it applies a domain function that denotes `role` ([[domainFunctionRoleOf]]). */
+  private def argumentsOf(term: Term, role: DomainFunctionRole, state: State): Option[Seq[Term]] = term match {
+    case App(function: DomainFun, arguments) if domainFunctionRoleOf(function, state).contains(role) => Some(arguments)
+    case _ => None
+  }
+
+  /** The pointer to an array whose elements are in the heap, if `term` is the array that it points to
+    * ([[FunctionRole.PointedArray]]). */
+  private def pointerToArray(term: Term, state: State): Option[Term] =
+    argumentsOf(term, FunctionRole.PointedArray, state).collect { case Seq(pointer) => pointer }
+
+  /** The array value, if `term` is its elements as a sequence ([[FunctionRole.ArrayElements]]). */
+  private def arrayOfElements(term: Term, state: State): Option[Term] =
+    argumentsOf(term, FunctionRole.ArrayElements, state).collect { case Seq(array) => array }
+
+  /** A slice, an array value or an array that a pointer points to, as the operand of an index or slice expression
+    * (`operand[...]`) or of `len` and `cap`. An array that a pointer points to is written with the pointer, as Go
+    * allows: `p` for `p[i]`, and `a` for `&a`. An operand that starts with a unary operator is put in parentheses
+    * ([[selectedFrom]]). */
+  private def formatOperand(term: Term, state: State, pcs: InsertionOrderedSet[Term]): String =
+    selectedFrom(formatTerm(pointerToArray(term, state).getOrElse(term), state, pcs))
+
+  /** The location of an element ([[DomainFunctionRole.ArrayElement]]) as an expression of the source: `s[i]` for the
+    * element `i` of the slice `s`, i.e. the element at `s`'s offset plus `i` in `s`'s array, and `p[i]` for the
+    * element `i` of the array that the pointer `p` points to (`a[i]` for `&a`). In a path condition, the expression
+    * stands for the value at the location, and `&s[i]` is the location itself. None for other locations of the
+    * encoding, e.g. an element of a slice's array that is not written with the slice. */
+  private def formatElementLocation(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    elementOf(term, state).map { case (indexed, position) =>
+      formatOperand(indexed, state, pcs) + "[" + formatTerm(position, state, pcs) + "]"
+    }
+
+  /** The slice or the array that a pointer points to, and the index, if `term` is the location of an element of it
+    * ([[DomainFunctionRole.ArrayElement]]): the slice `s` and `i` for the element `i` of `s`, i.e. the element at `s`'s
+    * offset plus `i` in `s`'s array, and the array and `i` for the element `i` of an array that a pointer points to. */
+  private def elementOf(term: Term, state: State): Option[(Term, Term)] =
+    argumentsOf(term, DomainFunctionRole.ArrayElement, state) match {
+      case Some(Seq(array, index)) =>
+        (argumentsOf(array, DomainFunctionRole.SliceArray, state), argumentsOf(index, FunctionRole.Sum, state)) match {
+          case (Some(Seq(slice)), Some(Seq(offset, position)))
+              if argumentsOf(offset, DomainFunctionRole.SliceOffset, state).contains(Seq(slice)) =>
+            Some((slice, position))
+          case _ =>
+            pointerToArray(array, state).map(_ => (array, index))
+        }
+      case _ => None
+    }
+
+  /** The element of a slice or of an array that a chunk of `field` is for, at `location`
+    * ([[formatElementLocation]]), if `field` holds the value at a location ([[SymbExLogger.isPointerTarget]]). A
+    * location whose slice or pointer cannot be printed is left to the encoding (see `notHeld`). */
+  private def formatElement(location: Term, field: String, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    if (holdsPointerTarget(field, state)) Try(formatElementLocation(location, state, pcs)).toOption.flatten else None
+
+  /** Applications of the domain functions of an encoding of slices and arrays in Gobra's syntax: lengths,
+    * capacities and the locations of elements, `&s[i]`. The other domain functions of such an encoding, e.g. the
+    * array and the offset of a slice, have no source syntax: they keep their encoded names. */
+  private def formatCollectionFunction(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    term match {
+      case App(function: DomainFun, arguments) =>
+        (domainFunctionRoleOf(function, state), arguments) match {
+          case (Some(DomainFunctionRole.Length), Seq(value)) => Some("len(" + formatLengthOperand(value, state, pcs) + ")")
+          case (Some(DomainFunctionRole.Capacity), Seq(value)) => Some("cap(" + formatLengthOperand(value, state, pcs) + ")")
+          case (Some(DomainFunctionRole.ArrayElement), _) => formatElementLocation(term, state, pcs).map(addressOf)
+          case _ => None
+        }
+      case _ => None
+    }
+
+  /** The operand of `len` or `cap`: an array that a pointer points to is written with the pointer, as Go allows,
+    * e.g. `len(p)`, and `len(a)` for `&a`. */
+  private def formatLengthOperand(term: Term, state: State, pcs: InsertionOrderedSet[Term]): String =
+    pointerToArray(term, state) match {
+      case Some(pointer) => selectedFrom(formatTerm(pointer, state, pcs))
+      case None => formatTerm(term, state, pcs)
+    }
+
+  /** An application of a function of a front end's encoding of slices and arrays ([[functionRoleOf]]) in Gobra's
+    * syntax: a sum, a slice expression `s[low:high]` or `s[low:high:max]`, the conversion `seq(...)` of a slice or an
+    * array, and `nil`. `arguments` are the arguments of the Viper function without the snapshot of its
+    * precondition. An array that a pointer points to has no syntax of its own: it is marked unknown, so that the
+    * path conditions that mention it are left out. None if the function has no role or the arguments do not fit
+    * it. */
+  private def formatEncodingFunction(term: Term, arguments: Seq[Term], state: State, pcs: InsertionOrderedSet[Term])
+                                    : Option[String] =
+    (functionRoleOf(term, state), arguments) match {
+      case (Some(FunctionRole.Sum), Seq(left, right)) =>
+        Some("(" + formatTerm(left, state, pcs) + " + " + formatTerm(right, state, pcs) + ")")
+      case (Some(FunctionRole.ArrayElements | FunctionRole.SliceElements), Seq(value)) =>
+        Some("seq(" + formatTerm(value, state, pcs) + ")")
+      case (Some(FunctionRole.Slicing), Seq(operand, low, high, bounds @ _*)) if bounds.size <= 1 =>
+        Some(formatOperand(operand, state, pcs) + "[" + (Seq(low, high) ++ bounds).map(formatTerm(_, state, pcs)).mkString(":") + "]")
+      case (Some(FunctionRole.NilValue), Seq()) => Some("nil")
+      case (Some(FunctionRole.PointedArray), _) => Some("🦁" + term.toString + "🦁") // HIC SUNT LEONES
+      case _ => None
+    }
 
   /** Gobra's `shStructDefault_<fields>()` (StructEncoding's default of a shared struct `T@`), which is how Gobra
     * encodes `nil` of type `*T` for a struct type T (PointerEncoding: [nil: *T°] -> [dflt(T@)]). It takes no
@@ -1497,9 +1786,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * an element of an array, has no target that is printed. */
   private def formatPointerTarget(pointer: Term, field: String, state: State, pcs: InsertionOrderedSet[Term])
                                  : Option[String] = {
-    val isTarget = SymbExLogger.isPointerTarget.exists { holdsTarget =>
-      state.program.findFieldOptionally(field).exists(holdsTarget)
-    }
+    val isTarget = holdsPointerTarget(field, state)
     val isSourcePointer = pointer match {
       case _: Var | _: SortWrapper | App(_: HeapDepFun, _) => true
       case _ => false
@@ -1508,12 +1795,24 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     if (isTarget && isSourcePointer) Try(formatTerm(pointer, state, pcs)).toOption.map(targetOf) else None
   }
 
-  /** The location that a chunk of a field is for, as an expression of the source: a field of a struct, or the
-    * target of a pointer ([[formatPointerTarget]]). None if the chunk can only be printed by its encoding. */
-  private def formatFieldLocation(chunk: BasicChunk, state: State, pcs: InsertionOrderedSet[Term]): Option[String] = {
-    val receiver = chunk.args.head
-    formatStructField(receiver, state, pcs).orElse(formatPointerTarget(receiver, chunk.id.name, state, pcs))
-  }
+  /** Whether the field of the Viper program called `field` holds the value at a location, i.e. the target of a
+    * pointer ([[SymbExLogger.isPointerTarget]]). */
+  private def holdsPointerTarget(field: String, state: State): Boolean =
+    SymbExLogger.isPointerTarget.exists { holdsTarget =>
+      state.program.findFieldOptionally(field).exists(holdsTarget)
+    }
+
+  /** The location that a chunk of a field is for, as an expression of the source: a field of a struct, an element
+    * of a slice or an array ([[formatElement]]), or the target of a pointer ([[formatPointerTarget]]). None if the
+    * chunk can only be printed by its encoding. */
+  private def formatFieldLocation(chunk: BasicChunk, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    formatLocation(chunk.args.head, chunk.id.name, state, pcs)
+
+  /** The location of `field` for `receiver` as an expression of the source ([[formatFieldLocation]]). */
+  private def formatLocation(receiver: Term, field: String, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    formatStructField(receiver, state, pcs)
+      .orElse(formatElement(receiver, field, state, pcs))
+      .orElse(formatPointerTarget(receiver, field, state, pcs))
 
   /** What a chunk is for: the location of a chunk of a field, which in a path condition stands for the value that
     * the location holds, or the instance of a predicate. */
@@ -1622,6 +1921,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
               if (!snaps.contains(basicChunk.snap)) snaps += basicChunk.snap -> (basicChunk, node)
             case _ =>
           }
+        case quantifiedChunk: QuantifiedFieldChunk => whenEnabled { recordQuantifiedChunk(quantifiedChunk, node) }
         case _ =>
       }
     }
@@ -1833,6 +2133,299 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     if (macros().isEmpty || !amount.existsDefined { case term if isMacro(term) => }) amount else written(amount)
   }
 
+  /** A chunk of a quantified field as a permission of the source ([[formatChunks]]).
+    *
+    * A chunk for a single location, e.g. one that an assignment made, is `acc(location, amount)`, as a chunk of a
+    * field that is not quantified is. A chunk that a quantifier made, `forall x :: c(x) ==> acc(e(x).f, p(x))`, is
+    * written as that quantifier: `forall x Int :: (c(x) ==> acc(location, amount))`, with the location of `e(x).f`,
+    * e.g. `&s[x]`. Silicon has the chunk's condition and amount for a location `?r`, written with the inverse
+    * function of `e`, which gives `x` for `e(x)`, and its image function, which says whether `?r` is an `e(x)`:
+    * putting `e(x)` for `?r`, `x` for the inverse function and true for the image function gives them for `x`.
+    * Where Silicon has a name for the amount that it took from the chunk ([[addMacro]]), e.g. for an assignment to
+    * one of its locations, the amount is told apart by the conditions under which it was taken
+    * ([[permissionWhere]]): the chunk for the elements of `s` after `s[1] = v` is
+    * `forall k Int :: ((((0 <= k) && (k < len(s))) && (k != 1)) ==> acc(&s[k]))`. The amount is written with
+    * the names instead if what they stand for is large ([[expandedSize]]), as after many assignments, or cannot
+    * be printed, e.g. because it was taken for a quantifier of a callee, with its own inverse function.
+    *
+    * The variables that the quantifier binds have their name of the source unless the entry has that name already
+    * for something else, and a name of their own if they are a temporary of the encoding or Silicon's `?r`. A chunk
+    * whose location cannot be printed is written with the encoding, `{receiver}#field`, as for other chunks. */
+  def formatQuantifiedFieldChunk(quantifiedFieldChunk: QuantifiedFieldChunk, state: State, pcs: InsertionOrderedSet[Term]): String =
+    Try(formatQuantifiedChunk(quantifiedFieldChunk, state, pcs)).getOrElse("\u22A5")
+
+  private def formatQuantifiedChunk(chunk: QuantifiedFieldChunk, state: State, pcs: InsertionOrderedSet[Term]): String = {
+    val written =
+      if (expandedSize(chunk.permValue, expansionLimit) <= expansionLimit)
+        Some(formatQuantifiedChunk(chunk, expandedMacros(chunk.permValue), state, pcs)).filterNot(_.contains("\uD83E\uDD81"))
+      else None
+    written.getOrElse(formatQuantifiedChunk(chunk, chunk.permValue, state, pcs))
+  }
+
+  /** The number of subterms of a permission amount up to which the macros that it applies are replaced by what they
+    * stand for in a heap entry ([[formatQuantifiedChunk]]). */
+  private val expansionLimit = 400
+
+  /** The number of subterms that `term` has with its macros replaced by what they stand for ([[addMacro]]), counted
+    * as a tree, or `limit + 1` if it has more. It is counted without the replacement: an amount that Silicon took
+    * from a chunk stands for a term with the chunk's earlier amount, which can have other such amounts, so that the
+    * tree doubles with each. */
+  private def expandedSize(term: Term, limit: Int): Int = {
+    val sizes = mutable.HashMap[Term, Int]()
+    def size(term: Term): Int = sizes.getOrElseUpdate(term, {
+      val subterms = term match {
+        case application: App if macros().contains(application) => Seq(macros()(application))
+        case _ => viper.silicon.state.utils.subterms(term)
+      }
+      subterms.foldLeft(1)((sum, subterm) => if (sum > limit) sum else math.min(limit + 1, sum + size(subterm)))
+    })
+    size(term)
+  }
+
+  /** A chunk of a quantified field as a permission of the source, with `permission` as its amount for a location
+    * `?r` ([[formatQuantifiedFieldChunk]]). */
+  private def formatQuantifiedChunk(chunk: QuantifiedFieldChunk, permission: Term, state: State,
+                                    pcs: InsertionOrderedSet[Term]): String = {
+    val field = chunk.id.name
+    def access(location: Term, amount: Term): String = {
+      val accessed = Try(formatLocation(location, field, state, pcs)).toOption.flatten.map(pointerTo)
+        .getOrElse("{" + location.toString + "}#" + field)
+      if (amount == FullPerm) "acc(" + accessed + ")" else "acc(" + accessed + ", " + formatTerm(amount, state, pcs) + ")"
+    }
+    chunk.singletonRcvr match {
+      case Some(receiver) =>
+        val (further, amount) = permissionWhere(permission.replace(`?r`, receiver), Nil, state, pcs)
+        further match {
+          case Some(condition) => "(" + formatTerm(condition, state, pcs) + " ==> " + access(receiver, amount) + ")"
+          case None => access(receiver, amount)
+        }
+      case None =>
+        // the variables that the quantifier binds, and the location for them, for which the chunk has `?r`
+        val (variables, location, forLocation) = chunk.invs match {
+          case Some(inverses) =>
+            val variables = inverses.qvarsToInverses.keys.toSeq
+            val location = inverses.invertibles.head
+            val ofLocation = inverses.qvarsToInversesOf(Seq(location)).toSeq.map { case (variable, inverse) =>
+              (inverse: Term) -> (variable: Term)
+            }
+            val inImage = inverses.qvarsToImages.values.toSeq.map { image =>
+              (App(image, inverses.additionalArguments :+ location): Term) -> (True: Term)
+            }
+            def forLocation(term: Term): Term = term.replace(`?r`, location).replace[Term](Map.from(ofLocation ++ inImage))
+            (variables, location, forLocation _)
+          case None =>
+            (Seq(`?r`), `?r`, (term: Term) => term)
+        }
+        // While the entry is printed, the variables are placeholders ([[boundPlaceholders]]): then each gets a name
+        // that the entry does not have yet.
+        val placeholders = boundPlaceholders(variables)
+        def bound(term: Term): Term = term.replace(variables, placeholders)
+        val condition = bound(forLocation(chunk.condition))
+        val (further, amount) = permissionWhere(bound(forLocation(permission)), Seq(condition), state, pcs)
+        val text = "(" + formatTerm(further.fold(condition)(And(condition, _)), state, pcs) + " ==> " +
+          access(bound(location), amount) + ")"
+        // a temporary of the encoding and Silicon's `?r` get a name of their own
+        val (declarations, named) = namedBoundVariables(text, variables, placeholders, {
+          case Var(SuffixedIdentifier(prefix, _, _), _, _) if !SymbExLogger.isTemporaryName(prefix.name) =>
+            variableName(prefix.name)
+          case Var(_, sorts.Ref, _) => "p"
+          case _ => "i"
+        })
+        "forall " + declarations.mkString(", ") + " :: " + named
+    }
+  }
+
+  /** `term` with the macros that it applies replaced by what they stand for ([[addMacro]]). */
+  private def expandedMacros(term: Term): Term =
+    if (macros().isEmpty) term
+    else term.transform { case application: App if macros().contains(application) => expandedMacros(macros()(application)) }()
+
+  /** A permission amount at a location, as Silicon has it for a chunk of a quantified field, where `assumed` holds:
+    * the further condition under which it is not none, if it has one, and the amount there. The amount is told
+    * apart by the conditions of its conditional parts that the path conditions and `assumed` do not decide, e.g.
+    * that the location is the one an assignment took the permission to: if it is one amount where some of them do
+    * not hold and none elsewhere, that is the further condition, e.g. `k != 1`. Two locations of elements of one
+    * slice or array are the same if their indices are ([[elementOf]]). If the amount cannot be told apart so, it is
+    * the conditional amount, without a further condition. */
+  private def permissionWhere(amount: Term, assumed: Seq[Term], state: State, pcs: InsertionOrderedSet[Term])
+                             : (Option[Term], Term) = {
+    val known = knownFacts(pcs)
+    def conjuncts(term: Term): Seq[Term] = term match {
+      case And(terms) => terms.flatMap(conjuncts)
+      case _ => Seq(term)
+    }
+    val facts = assumed.flatMap(conjuncts).toSet
+    // A comparison of two locations of elements of one slice or array is the comparison of their indices. The
+    // path conditions can say that it is one slice, e.g. a parameter and the variable of the body that it is
+    // copied to.
+    def normalized(condition: Term): Term = condition match {
+      case Equals(location0, location1) =>
+        (elementOf(location0, state), elementOf(location1, state)) match {
+          case (Some((indexed0, index0)), Some((indexed1, index1))) if known.areEqual(indexed0, indexed1) =>
+            Equals(index0, index1)
+          case _ => condition
+        }
+      case _ => condition
+    }
+    def decide(condition: Term, cases: Map[Term, Boolean]): Option[Boolean] = normalized(condition) match {
+      case True => Some(true)
+      case False => Some(false)
+      case decided if cases.contains(decided) => cases.get(decided)
+      case fact if facts.contains(fact) => Some(true)
+      case Not(negated) => decide(negated, cases).map(!_)
+      case And(terms) =>
+        val decisions = terms.map(decide(_, cases))
+        if (decisions.forall(_.contains(true))) Some(true) else if (decisions.contains(Some(false))) Some(false) else None
+      case equality @ Equals(_, _) =>
+        if (known.holds(equality)) Some(true) else if (known.refutes(equality)) Some(false) else None
+      case _ => None
+    }
+    def evaluated(amount: Term, cases: Map[Term, Boolean]): Term = amount match {
+      case Ite(condition, p0, p1) => decide(condition, cases) match {
+        case Some(true) => evaluated(p0, cases)
+        case Some(false) => evaluated(p1, cases)
+        case None => Ite(normalized(condition), evaluated(p0, cases), evaluated(p1, cases))
+      }
+      case PermMin(p0, p1) =>
+        val (e0, e1) = (evaluated(p0, cases), evaluated(p1, cases))
+        known.least(e0, e1).getOrElse(PermMin(e0, e1))
+      case PermPlus(p0, p1) => PermPlus(evaluated(p0, cases), evaluated(p1, cases))
+      case PermMinus(p0, p1) => PermMinus(evaluated(p0, cases), evaluated(p1, cases))
+      case PermTimes(p0, p1) => PermTimes(evaluated(p0, cases), evaluated(p1, cases))
+      case IntPermTimes(factor, p) => IntPermTimes(factor, evaluated(p, cases))
+      case PermIntDiv(p, divisor) => PermIntDiv(evaluated(p, cases), divisor)
+      case _ => amount
+    }
+    def atom(condition: Term): Term = normalized(condition) match {
+      case Not(negated) => atom(negated)
+      case positive => positive
+    }
+    val atoms = amount.deepCollect { case Ite(condition, _, _) => condition }
+      .filter(decide(_, Map.empty).isEmpty).map(atom).distinct
+    if (atoms.isEmpty || atoms.size > 6) (None, evaluated(amount, Map.empty))
+    else {
+      val cases = atoms.foldLeft(Seq(Map.empty[Term, Boolean])) { (partial, condition) =>
+        partial.flatMap(chosen => Seq(chosen + (condition -> false), chosen + (condition -> true)))
+      }
+      val amounts = cases.map(chosen => chosen -> evaluated(amount, chosen))
+      val (some, none) = amounts.partition(_._2 != NoPerm)
+      val distinct = some.map(_._2).distinct
+      if (amounts.map(_._2).distinct.size == 1) (None, amounts.head._2)
+      else if (distinct.size == 1) {
+        // the conditions that hold, or do not, wherever the amount is not none, if they tell those cases apart
+        val constant = atoms.flatMap { condition =>
+          some.map(_._1(condition)).distinct match {
+            case Seq(holds) => Some(condition -> holds)
+            case _ => None
+          }
+        }
+        if (constant.nonEmpty && none.forall { case (chosen, _) => constant.exists { case (c, holds) => chosen(c) != holds } })
+          (Some(And(constant.map { case (condition, holds) => if (holds) condition else Not(condition) })), distinct.head)
+        else (None, evaluated(amount, Map.empty))
+      }
+      else (None, evaluated(amount, Map.empty))
+    }
+  }
+
+  /** Records a chunk of a quantified field of a state after a node ([[populateSnaps]]): the node after which it was
+    * first held, and whether it is the first chunk that held its field value function. */
+  private def recordQuantifiedChunk(chunk: QuantifiedFieldChunk, node: ast.Node): Unit = {
+    if (!quantifiedChunkFirstHeld.contains(chunk))
+      quantifiedChunkFirstHeld.putIfAbsent(chunk, (node, quantifiedChunkRecords.getAndIncrement()))
+    valueMapHolders.putIfAbsent(chunk.fvf, chunk)
+  }
+
+  /** Silicon summarised the `chunks` of `resource` in the value function `valueMap`, to read a field that has several
+    * chunks: where a chunk has permission, the function has the chunk's values. Only fields are recorded. */
+  def recordSummary(valueMap: Term, resource: ast.Resource, chunks: Seq[QuantifiedBasicChunk]): Unit = whenEnabled {
+    resource match {
+      case _: ast.Field => summaries.putIfAbsent(valueMap, chunks.collect { case chunk: QuantifiedFieldChunk => chunk })
+      case _ =>
+    }
+  }
+
+  /** Silicon stored `value` at the location `arguments` of `resource` in a chunk for this location alone, whose field
+    * value function is `valueMap`, e.g. for an assignment to a quantified field. The chunk is the only one that holds
+    * the value: it is printed as the location ([[formatQuantifiedFieldValue]]). Only fields are recorded. */
+  def recordSingletonValue(value: Term, resource: ast.Resource, valueMap: Term, arguments: Seq[Term]): Unit = whenEnabled {
+    (resource, arguments) match {
+      case (field: ast.Field, Seq(receiver)) => singletonValues.putIfAbsent(value, (field.name, valueMap, receiver))
+      case _ =>
+    }
+  }
+
+  /** A value that no chunk of a field holds, but that Silicon stored at a location of a quantified field
+    * ([[recordSingletonValue]]), as the location's value. */
+  private def formatSingletonValue(value: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[String] =
+    singletonValues.get(value).map { case (field, valueMap, receiver) =>
+      formatQuantifiedFieldValue(Lookup(field, valueMap, receiver), field, valueMap, receiver, state, pcs)
+    }
+
+  /** Whether the field value function `valueMap` has the values that the heap of `state` holds where Silicon read
+    * the field from it, i.e. where the chunks that it was read from had permission. That is so if those chunks are
+    * still in the heap as they were: the chunk that held the function first, and all chunks of a summary
+    * ([[recordSummary]]). Silicon keeps the function of a chunk that it takes permission from, e.g. for an
+    * assignment, and only changes its permission: the function's value at the assigned location is the value
+    * before the assignment. Such a chunk is another chunk, and the function's values count as earlier values at
+    * all locations, also at those whose values the assignment left as they were. */
+  private def isCurrentValueMap(valueMap: Term, state: State): Boolean = {
+    lazy val heapChunks = state.h.values.collect { case chunk: QuantifiedFieldChunk => chunk }.toSet
+    valueMapHolders.get(valueMap) match {
+      case Some(holder) => heapChunks.contains(holder)
+      case None => summaries.get(valueMap).exists(chunks => chunks.nonEmpty && chunks.forall(heapChunks.contains))
+    }
+  }
+
+  /** The node after which the heap had the values of the field value function `valueMap`: after which the chunk that
+    * held it first was first held, and after which all chunks of a summary were, i.e. the last of the nodes after
+    * which they were first held. None if a chunk was never held after a node. */
+  private def valueMapSince(valueMap: Term): Option[ast.Node] = valueMapFirstHeld(valueMap).map(_._1)
+
+  /** [[valueMapSince]], with the number of the record, which orders the records. */
+  private def valueMapFirstHeld(valueMap: Term): Option[(ast.Node, Int)] =
+    valueMapHolders.get(valueMap).map(Seq(_)).orElse(summaries.get(valueMap)).flatMap { chunks =>
+      val firstHeld = chunks.map(quantifiedChunkFirstHeld.get)
+      if (firstHeld.nonEmpty && firstHeld.forall(_.isDefined)) Some(firstHeld.flatten.maxBy(_._2)) else None
+    }
+
+  /** Whether `term` is a field value function of a chunk of a quantified field, or one that summarises such chunks. */
+  private def isValueMap(term: Term): Boolean = valueMapHolders.contains(term) || summaries.contains(term)
+
+  /** A function whose precondition has quantified permissions to a field is applied to a snapshot with field value
+    * functions ([[isValueMap]]). If the heap of `state` no longer has the values of one of them
+    * ([[isCurrentValueMap]]), the function is applied in an earlier heap, as [[earlierHeap]] tells for other
+    * snapshots: Some(Some(node)) if the snapshot consists of field value functions alone, and the heap had all of
+    * them after `node`, the last of the nodes after which it had one ([[valueMapFirstHeld]]); Some(None) if that
+    * cannot be told, e.g. because the snapshot has parts of other kinds. None if the heap of `state` has the values
+    * of all of them. */
+  private def earlierQuantifiedHeap(snapshot: Term, state: State): Option[Option[ast.Node]] = {
+    val parts = snapshotParts(snapshot)
+    if (!parts.exists(part => isValueMap(part) && !isCurrentValueMap(part, state))) None
+    else if (!parts.forall(isValueMap)) Some(None)
+    else {
+      val firstHeld = parts.map(valueMapFirstHeld)
+      Some(if (firstHeld.forall(_.isDefined)) Some(firstHeld.flatten.maxBy(_._2)._1) else None)
+    }
+  }
+
+  /** The value of a quantified field at a location, as Silicon reads it from a field value function:
+    * `Lookup(field, valueMap, at)`. It is the location as an expression of the source ([[formatLocation]]), which
+    * stands for the value at the location, if the heap of `state` still has the function's values
+    * ([[isCurrentValueMap]]). Otherwise it is the value that the location had after the node after which the heap
+    * had them ([[valueMapSince]]), and it gets a name, which is defined at that node, as other earlier values do.
+    * It is marked unknown if the location cannot be printed, and if it is an earlier value at a location that is
+    * written with a variable that a quantifier binds, which has no value outside of the quantifier. */
+  private def formatQuantifiedFieldValue(lookup: Term, field: String, valueMap: Term, at: Term, state: State,
+                                         pcs: InsertionOrderedSet[Term]): String = {
+    val unknown = "🦁" + lookup.toString + "🦁" // HIC SUNT LEONES
+    Try(formatLocation(at, field, state, pcs)).toOption.flatten match {
+      case Some(location) if isCurrentValueMap(valueMap, state) => location
+      case Some(location) if !at.existsDefined { case Var(_: SimpleIdentifier, _, _) => } =>
+        valueMapSince(valueMap).map(toVarWithPosition(location, _)).getOrElse(unknown)
+      case _ => unknown
+    }
+  }
+
   /** The chunks as permissions. The permission to a location is written with a pointer to the location, as in the
     * source: `acc(&x)` for a variable, `acc(&n.f)` for a field of a struct, and `acc(p)` for the target of the
     * pointer `p` ([[pointerTo]]). A chunk of a field for which the source has no expression is `acc({receiver}#field)`,
@@ -1855,6 +2448,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         } else {
           "acc(" + accessed + ", " + formatTerm(amount, state, pcs) + ")"
         }
+      case quantifiedFieldChunk: QuantifiedFieldChunk =>
+        formatQuantifiedFieldChunk(quantifiedFieldChunk, state, pcs)
       case _ => "\u22A5"
     }
   }
@@ -1875,7 +2470,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case Combine(_, _) => false
       case First(_) => false
       case Second(_) => false
-      case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" => firstHolder(term).isDefined
+      case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" =>
+        firstHolder(term).isDefined || singletonValues.contains(term)
       case Var(SuffixedIdentifier(prefix, _, _), _, _) => true
       case SortWrapper(_, _) => firstHolder(term).isDefined
       case Null => true
@@ -2162,8 +2758,9 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
 
   /** Text that the formatters print for what they have no source code for: the markers that [[formatTerm]] puts
     * around terms that it cannot print, the encoded names of the Viper program and of Silicon's symbols (as in
-    * `Intint32$$$$_E_$$$`, `slen[Int](a)` and `x@1@01`), and `old(x)` for an earlier value of `x` that has no name. */
-  private val notSourceCode = """\$|\b\w+\[[^()]*\]\(|@\d+@\d+|🦁|🐉|\bold\(""".r
+    * `Intint32$$$$_E_$$$`, `slen[Int](a)` and `x@1@01`), `old(x)` for an earlier value of `x` that has no name, and
+    * a field of a struct that is selected by its position, `x.#0`, because its name is not known. */
+  private val notSourceCode = """\$|\b\w+\[[^()]*\]\(|@\d+@\d+|🦁|🐉|\bold\(|\.#\d""".r
 
   private val identifier = """[\p{L}\p{Nd}_]+""".r
 
@@ -2265,10 +2862,15 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     snapsAtRecord.clear()
     unfoldedFrom.clear()
     latestKnownFacts = None
+    valueMapHolders.clear()
+    quantifiedChunkFirstHeld.clear()
+    summaries.clear()
+    singletonValues.clear()
     lastNode = member
     freshTerms.clear()
     functionApps.clear()
     variableNames.clear()
+    variableTypes.clear()
     addressVariables.clear()
     callResults.clear()
     unheldResultNames.clear()

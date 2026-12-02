@@ -487,6 +487,8 @@ object evaluator extends EvaluationRules {
         })
 
       case sourceQuant: ast.QuantifiedExp /*if config.disableLocalEvaluations()*/ =>
+        // the log has the names and the types of the source of the variables that the quantifier declares
+        sourceQuant.variables.foreach(v.symbExLog.registerVariable(_))
         val (eQuant, qantOp, eTriggers) = sourceQuant match {
           case forall: ast.Forall =>
             /* It is expected that quantifiers have already been provided with triggers,

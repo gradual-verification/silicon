@@ -339,6 +339,8 @@ object producer extends ProductionRules {
 
 
       case qpa@QuantifiedPermissionAssertion(forall, cond, accPred) =>
+        // the log has the names and the types of the source of the variables that the quantifier declares
+        forall.variables.foreach(v.symbExLog.registerVariable(_))
         val resource = accPred.res(s.program)
         val resAcc = accPred.loc
         val eArgs = resAcc.args(s.program)
