@@ -15,9 +15,9 @@ import viper.silicon.resources.FieldID
 import viper.silicon.rules.InverseFunctions
 import viper.silicon.state.{BasicChunk, BasicChunkIdentifier, DefaultSymbolConverter, Heap, Identifier,
   QuantifiedFieldChunk, State, Store}
-import viper.silicon.state.terms.{And, App, AtMost, BuiltinEquals, FractionPermLiteral, Forall, Fun, FullPerm, Ite,
-  IntLiteral, Less, Lookup, Macro, NoPerm, PermMin, PermMinus, Quantification, SeqAt, SeqLength, SeqUpdate, SortWrapper,
-  Term, True, Unit, Var, sorts}
+import viper.silicon.state.terms.{And, App, AtMost, BuiltinEquals, EmptySet, FractionPermLiteral, Forall, Fun, FullPerm,
+  Ite, IntLiteral, Less, Lookup, Macro, NoPerm, PermMin, PermMinus, Quantification, SeqAppend, SeqAt, SeqLength, SeqNil,
+  SeqSingleton, SeqUpdate, SortWrapper, Term, True, Unit, Var, sorts}
 import viper.silicon.state.terms.predef.`?r`
 import viper.silicon.verifier.Verifier
 import viper.silver.ast
@@ -149,7 +149,7 @@ class SliceFormattingTests extends AnyFunSuite {
       predicateData = Map.empty,
       functionData = Map.empty)
     private val config = LogConfig.default()
-    private val member = ast.Method("test", Nil, Nil, Nil, Nil, None)()
+    val member: ast.Method = ast.Method("test", Nil, Nil, Nil, Nil, None)()
     // Formatting does not inspect the member's path-condition stack.
     val logger = new MemberSymbExLog(SymbExLog(config), config, member, null)
 
@@ -453,8 +453,9 @@ class SliceFormattingTests extends AnyFunSuite {
       case declaration: ast.LocalVarDecl if declaration.name == "k_V0" => Some("k")
       case _ => None
     }
+    // the type is asked for the member that is logged, whose source can have a name of its own for it
     SymbExLogger.sourceTypeFinder = Some {
-      case declaration: ast.LocalVarDecl if declaration.name == "k_V0" => Some("int32")
+      case (declaration: ast.LocalVarDecl, member) if declaration.name == "k_V0" && member == f.member => Some("int32")
       case _ => None
     }
     // Silicon registers the declaration of a quantifier's variable when it evaluates the quantifier
@@ -468,5 +469,75 @@ class SliceFormattingTests extends AnyFunSuite {
     assert(f.logger.formatQVar(flag) == "b bool")
     val elements = Var(Identifier("xs", "@", "2"), sorts.Seq(sorts.Int), false)
     assert(f.logger.formatQVar(elements) == "xs seq[int]")
+  }
+
+  test("an empty sequence or set is a literal of Gobra with the type of its elements") {
+    val f = new Fixture
+    assert(f.format(SeqNil(sorts.Bool)) == "seq[bool]{}")
+    assert(f.format(EmptySet(sorts.Int)) == "set[int]{}")
+    assert(f.format(SeqNil(sorts.Set(sorts.Int))) == "seq[set[int]]{}")
+    assert(f.format(SeqLength(SeqNil(sorts.Int))) == "len(seq[int]{})")
+  }
+
+  test("an empty sequence or set has the type of the source if all that are evaluated of its sort have the same") {
+    val f = new Fixture
+    // the front end knows the type of the source of a literal, here written into the node
+    def literal(typ: String) = ast.EmptySeq(ast.Int)(info = ast.SimpleInfo(Seq(typ)))
+    SymbExLogger.sourceTypeFinder = Some {
+      case (empty: ast.EmptySeq, member) if member == f.member => empty.info.comment.headOption
+      case _ => None
+    }
+    // Gobra encodes all integer types as integers: an empty sequence of them is one term
+    val empty = SeqNil(sorts.Int)
+    assert(f.format(empty) == "seq[int]{}")
+    f.logger.registerEmptyCollection(literal("seq[int32]"), empty)
+    f.logger.registerEmptyCollection(literal("seq[int32]"), empty)
+    assert(f.format(empty) == "seq[int32]{}")
+    assert(f.format(SeqNil(sorts.Bool)) == "seq[bool]{}")
+    // a node without a type of the source, e.g. one that the encoding adds
+    f.logger.registerEmptyCollection(ast.EmptySet(ast.Int)(), EmptySet(sorts.Int))
+    assert(f.format(EmptySet(sorts.Int)) == "set[int]{}")
+    // a second type of the source with the same sort: the term does not say which of the two it has
+    f.logger.registerEmptyCollection(literal("seq[uint8]"), empty)
+    assert(f.format(empty) == "seq[int]{}")
+  }
+
+  test("a wildcard amount is printed as the wildcard of Gobra") {
+    val f = new Fixture
+    // Silicon's fresh amount for a permission written as a wildcard
+    val wildcard = Var(Identifier("$k", "@", "3"), sorts.Perm, false)
+    assert(f.format(wildcard) == "_")
+    assert(f.format(PermMinus(wildcard, FractionPermLiteral(Rational(1, 2)))) == "(_-1/2)")
+  }
+
+  test("a sequence with elements is a literal of Gobra with the type of the source if all evaluated have the same") {
+    val f = new Fixture
+    // the front end knows the type of the source of a literal, here written into the node
+    def literal(typ: String) = ast.ExplicitSeq(Seq(ast.IntLit(1)()))(info = ast.SimpleInfo(Seq(typ)))
+    def empty(typ: String) = ast.EmptySeq(ast.Int)(info = ast.SimpleInfo(Seq(typ)))
+    SymbExLogger.sourceTypeFinder = Some {
+      case (literal: ast.ExplicitSeq, member) if member == f.member => literal.info.comment.headOption
+      case (empty: ast.EmptySeq, member) if member == f.member => empty.info.comment.headOption
+      case _ => None
+    }
+    // Silicon evaluates `seq[T]{x}` to a sequence with one element, and appends one for each further element
+    val one = SeqSingleton(IntLiteral(1))
+    val two = SeqAppend(SeqSingleton(IntLiteral(1)), SeqSingleton(IntLiteral(2)))
+    // without a literal of its sort that was evaluated: the type of Gobra for the sort
+    assert(f.format(one) == "seq[int]{1}")
+    assert(f.format(SeqSingleton(True)) == "seq[bool]{true}")
+    assert(f.format(SeqLength(two)) == "len((seq[int]{1} ++ seq[int]{2}))")
+    f.logger.registerSequenceLiteral(literal("seq[int32]"), two)
+    f.logger.registerSequenceLiteral(literal("seq[int32]"), one)
+    assert(f.format(one) == "seq[int32]{1}")
+    assert(f.format(two) == "(seq[int32]{1} ++ seq[int32]{2})")
+    // an empty sequence is a term of its own: the type of the one does not decide the other's
+    f.logger.registerEmptyCollection(empty("seq[uint8]"), SeqNil(sorts.Int))
+    assert(f.format(SeqNil(sorts.Int)) == "seq[uint8]{}")
+    assert(f.format(one) == "seq[int32]{1}")
+    // a second type of the source with the same sort: the term does not say which of the two it has
+    f.logger.registerSequenceLiteral(literal("seq[int]"), one)
+    assert(f.format(one) == "seq[int]{1}")
+    assert(f.format(SeqNil(sorts.Int)) == "seq[uint8]{}")
   }
 }

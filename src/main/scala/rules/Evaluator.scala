@@ -849,7 +849,10 @@ object evaluator extends EvaluationRules {
         Q(s1, t, e0New.map(e0p => ast.SeqTake(e0p, e1New.get)(e.pos, e.info, e.errT)), v1))
       case ast.SeqLength(e0) => eval(s, e0, pve, v)((s1, t0, e0New, v1) =>
         Q(s1, SeqLength(t0), e0New.map(e0p => ast.SeqLength(e0p)(e.pos, e.info, e.errT)), v1))
-      case ast.EmptySeq(typ) => Q(s, SeqNil(v.symbolConverter.toSort(typ)), Option.when(withExp)(e), v)
+      case ast.EmptySeq(typ) =>
+        val empty = SeqNil(v.symbolConverter.toSort(typ))
+        v.symbExLog.registerEmptyCollection(e, empty)
+        Q(s, empty, Option.when(withExp)(e), v)
       case ast.RangeSeq(e0, e1) => evalBinOp(s, e0, e1, SeqRanged, pve, v)((s1, t, e0New, e1New, v1) =>
         Q(s1, t, e0New.map(e0p => ast.RangeSeq(e0p, e1New.get)(e.pos, e.info, e.errT)), v1))
 
@@ -872,6 +875,7 @@ object evaluator extends EvaluationRules {
           val tSeq =
             tEs.tail.foldLeft[SeqTerm](SeqSingleton(tEs.head))((tSeq, te) =>
               SeqAppend(tSeq, SeqSingleton(te)))
+          v1.symbExLog.registerSequenceLiteral(seq, tSeq)
           val debugExp = Option.when(withExp)({
             val expNew = ast.EqCmp(ast.SeqLength(ast.ExplicitSeq(esNew.get)())(), ast.IntLit(es.size)())(seq.pos, seq.info, seq.errT)
             val exp = ast.EqCmp(ast.SeqLength(seq)(), ast.IntLit(es.size)())(seq.pos, seq.info, seq.errT)
@@ -883,7 +887,9 @@ object evaluator extends EvaluationRules {
       /* Sets and multisets */
 
       case ast.EmptySet(typ) =>
-        Q(s, EmptySet(v.symbolConverter.toSort(typ)), Option.when(withExp)(e), v)
+        val empty = EmptySet(v.symbolConverter.toSort(typ))
+        v.symbExLog.registerEmptyCollection(e, empty)
+        Q(s, empty, Option.when(withExp)(e), v)
       case ast.EmptyMultiset(typ) =>
         Q(s, EmptyMultiset(v.symbolConverter.toSort(typ)), Option.when(withExp)(e), v)
 

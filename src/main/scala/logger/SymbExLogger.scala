@@ -31,6 +31,8 @@ import viper.silicon.state.terms.predef.`?r`
 import viper.silicon.{Config, Map}
 import viper.silver.ast
 import viper.silver.ast.{Exp, Member, TranslatedPosition}
+import viper.silver.parser.PKwOp.Setminus
+import viper.silver.verifier.VerificationError
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.elidable
@@ -209,9 +211,9 @@ import scala.util.{Failure, Success, Try}
 /** How a front end describes an error record in the JSON log (message and, if known, source position). */
 case class JsonError(message: String, line: Option[Int] = None, column: Option[Int] = None)
 
-/** What a domain function denotes in a front end's encoding of an algebraic datatype (ADT), or of slices and arrays,
-  * as a domain, as reported by [[SymbExLogger.domainFunctionRole]], so that terms applying it can be printed in the
-  * front end's syntax. Clause and field names are source names. */
+/** What a domain function denotes in a front end's encoding of an algebraic datatype (ADT), of slices and arrays, or
+  * of types, as a domain, as reported by [[SymbExLogger.domainFunctionRole]], so that terms applying it can be printed
+  * in the front end's syntax. Clause and field names are source names. */
 sealed trait DomainFunctionRole
 
 object DomainFunctionRole {
@@ -243,6 +245,13 @@ object DomainFunctionRole {
     * array: it is written `s[i]`, as an element of an array that a pointer points to ([[FunctionRole.PointedArray]])
     * is, and it is the value that a field of a [[SymbExLogger.isPointerTarget pointer target]] holds there. */
   case object ArrayElement extends DomainFunctionRole
+  /** A type of the source, which the function builds from the types that are its arguments: written with the
+    * arguments between the parts of `syntax`, which has one part more than there are arguments, e.g. `Seq("*", "")`
+    * for Gobra's pointer types `*T`. As a value, the type is written as a type expression, `type[*T]`. */
+  case class Type(syntax: Seq[String]) extends DomainFunctionRole
+  /** Whether the first argument, a type ([[Type]]), implements the second. It has no syntax of its own: Gobra checks
+    * it for a type assertion ([[FunctionRole.Asserted]]). */
+  case object Subtype extends DomainFunctionRole
 }
 
 /** What a function of the Viper program denotes in a front end's encoding, as reported by
@@ -268,6 +277,11 @@ object FunctionRole {
   case object Slicing extends FunctionRole
   /** The value `nil`, e.g. of a slice type. */
   case object NilValue extends FunctionRole
+  /** The second argument, which the function returns once it has asserted the first, e.g. Gobra's type assertion
+    * `v.(T)`, which asserts that the dynamic type of `v` implements `T` ([[DomainFunctionRole.Subtype]]). */
+  case object Asserted extends FunctionRole
+  /** The dynamic type of the argument, a value of an interface type: `typeOf(value)`. */
+  case object DynamicType extends FunctionRole
 }
 
 /** What a node of the Viper program has of the variable of the source that it stands for, as reported by
@@ -286,17 +300,22 @@ object VariableRole {
   * name if that is its receiver ([[SymbExLogger.hasReceiver]]). */
 private[logger] case class SourceMember(name: String, hasReceiver: Boolean)
 
-/** The logged statements of a member as [[MemberSymbExLogger.annotateSource]] arranges them: in the order and with
-  * the branching of the symbolic execution. */
+/** The logged states of a member as [[MemberSymbExLogger.annotateSource]] arranges them, in the order and with
+  * the branching of the symbolic execution, and the comments that it writes about them. */
 private[logger] object SourceAnnotation {
   sealed trait Node
 
-  /** A logged statement that ends at `line`: `record` is its state, or the state after the last of several
-    * consecutive ones that end at the line. `previousPCs` are the path conditions of the logged statement that was
-    * executed before it (before the first of them). */
-  case class Visit(line: Int, record: AfterExecuteRecord, previousPCs: InsertionOrderedSet[Term]) extends Node
+  /** A logged state that is shown at `line`: `state`, which `record` has. It is the state after a logged statement
+    * that ends at the line, or the state in which the body of the member starts, at the line that opens the body;
+    * of several consecutive ones at the line, it is the last one. Or it is the state in which an error was reported,
+    * at the line at which the error is. `previousPCs` are the path conditions of the logged state before it (before
+    * the first of them). */
+  case class Visit(line: Int, record: DataRecord, state: State, previousPCs: InsertionOrderedSet[Term]) extends Node {
+    /** The error that was reported in the state, if it is the state of an error. */
+    def error: Option[ErrorRecord] = Some(record).collect { case error: ErrorRecord => error }
+  }
 
-  /** A point at which the symbolic execution branched, with the logged statements of each branch, of which at least
+  /** A point at which the symbolic execution branched, with the logged states of each branch, of which at least
     * one has some. `condition` holds in the first of two branches and does not hold in the second; without it, the
     * branches follow the edges that leave a block of the control flow graph. */
   case class Fork(condition: Option[Term], branches: Vector[Seq[Node]]) extends Node
@@ -304,6 +323,46 @@ private[logger] object SourceAnnotation {
   /** A part of a comment. Unless it `isAtomic`, it needs parentheses as a part of a larger one. */
   case class Rendering(text: String, isAtomic: Boolean) {
     def embedded: String = if (isAtomic) text else "(" + text + ")"
+  }
+
+  /** The comments that a log adds to a line of the source: those that show the `states` that are logged at the
+    * line, each on a line of its own after the line, and `definitions` at the end of the line. */
+  case class LineComments(states: Seq[String], definitions: Option[String])
+
+  /** The conjunction of `conjuncts` as the source writes it, `a && b`, and `true` if there are none. The formatters
+    * print every operation in parentheses. A conjunct only keeps them where it needs them as an operand of `&&`:
+    * if it is an operation that binds weaker (`||`, `==>`, `? :`), or a quantifier, whose body extends as far as
+    * possible. */
+  def conjunction(conjuncts: Seq[String]): Rendering = conjuncts.map(withoutParentheses) match {
+    case Seq() => Rendering("true", isAtomic = true)
+    // on its own, it has no parentheses either: only a larger comment puts an operation in parentheses again
+    case Seq(only) => Rendering(only, isAtomic = conjuncts.head == only && !bindsWeakerThanAnd(only))
+    case operations =>
+      val operands = operations.map(operation => Rendering(operation, !bindsWeakerThanAnd(operation)).embedded)
+      Rendering(operands.mkString(" && "), isAtomic = false)
+  }
+
+  private def bindsWeakerThanAnd(operation: String): Boolean =
+    outsideBrackets(operation, " || ", " ==> ", " ? ", " :: ").nonEmpty
+
+  /** `text` without the parentheses around all of it, if it has them. */
+  private def withoutParentheses(text: String): String = {
+    val open = nesting(text)
+    val isEnclosed = text.length > 1 && text.head == '(' && text.last == ')' && (1 until text.length).forall(open(_) > 0)
+    if (isEnclosed) text.substring(1, text.length - 1) else text
+  }
+
+  /** The positions in `text` at which one of `operators` starts outside of all brackets. */
+  def outsideBrackets(text: String, operators: String*): Seq[Int] = {
+    val open = nesting(text)
+    text.indices.filter(index => open(index) == 0 && operators.exists(text.startsWith(_, index)))
+  }
+
+  /** How many brackets are open before each character of `text`. */
+  private def nesting(text: String): IndexedSeq[Int] = text.scanLeft(0) {
+    case (depth, '(' | '[' | '{') => depth + 1
+    case (depth, ')' | ']' | '}') => depth - 1
+    case (depth, _) => depth
   }
 }
 
@@ -340,10 +399,20 @@ case object SymbExLogger {
 
   var sourceNameFinder: Option[ast.Node => Option[String]] = None
 
+  /** Set by a front end in whose source the name of a declaration depends on where it is used: the name that the
+    * source of a member has for the function, predicate or variable that a node of the Viper program declares or
+    * applies, or None if that source has no name for it. E.g. a file of a Go program names what another package
+    * declares with the name that it imports the package by, `pkg.x`. The log of a member is written with these
+    * names, and without this with those of [[sourceNameFinder]]. */
+  var sourceNameInMember: Option[(ast.Node, ast.Member) => Option[String]] = None
+
   /** Set by a front end whose source declares the types of variables: the type of the variable of the source that a
-    * node of the Viper program declares, as the source writes it, e.g. `int32` for the declaration of the variable
-    * of a quantifier `forall i int32 :: ...`. The log writes the variables of quantifiers with it. */
-  var sourceTypeFinder: Option[ast.Node => Option[String]] = None
+    * node of the Viper program declares, as the source of the member whose log is printed writes it, e.g. `int32`
+    * for the declaration of the variable of a quantifier `forall i int32 :: ...`, or the type of the collection
+    * literal of the source that a node encodes, e.g. `seq[int32]` for `seq[int32]{}` or `seq[int32]{x}`. The log
+    * writes the variables of quantifiers and the literals of collections with it. A type can depend on that member,
+    * e.g. a type of another package is qualified as the member's file imports the package. */
+  var sourceTypeFinder: Option[(ast.Node, ast.Member) => Option[String]] = None
 
   /** Set by a front end that encodes algebraic datatypes as domains: what a domain function declaration denotes
     * in that encoding, if anything, in the source of the member whose log is printed. Names can depend on that
@@ -373,6 +442,47 @@ case object SymbExLogger {
     * receiver is its first argument. E.g. Gobra's predicates and pure methods of a type have a receiver. */
   var hasReceiver: Option[ast.Node => Boolean] = None
   var isRecordLogged: Option[AfterExecuteRecord => Boolean] = None
+
+  /** Set by a front end that knows the errors of the verification: the one of them that an error which Silicon
+    * logged ([[ErrorRecord]]) is, if it is one. Silicon logs an error whenever it creates a failure, and not every
+    * failure becomes a part of the result of the verification: not the one of an attempt that Silicon repeats, and
+    * some are created before the check that they are for. The error of the verification can also be another one
+    * than the logged error, e.g. after a plugin transformed it. The log of a member only shows the errors that the
+    * front end finds, at their positions (and without a front end, all that Silicon logged in a last attempt, at
+    * their own positions). */
+  var reportedError: Option[VerificationError => Option[VerificationError]] = None
+
+  /** Set by a front end whose source does not open the body of a method where the body of the Viper method starts:
+    * the statement of the method that starts where the source opens the body, e.g. the encoding of the block of a
+    * function of Go, which starts at its opening brace, or None for a method whose body the source does not have.
+    * The state in which the body starts is logged at the line at which this statement starts. */
+  var bodyStart: Option[ast.Method => Option[ast.Stmt]] = None
+
+  /** `source`, the text of a file, with the comments of the logs of members that the file declares: for each of
+    * `logs`, those that [[MemberSymbExLogger.annotateSource]] describes. The logs are applied together because they
+    * add lines, and each of them refers to the lines of `source`. Where several logs have comments for a line, the
+    * comments follow each other in the order of `logs`. */
+  def annotateSource(source: String, logs: Seq[MemberSymbExLogger]): String = {
+    val lines = source.split("\n", -1)
+    val comments = logs.map(_.sourceComments(lines.length))
+    // A comment must neither continue on a further line nor end a block comment that its line is a part of.
+    def comment(text: String): String = "// " + text.replaceAll("\\s*[\\r\\n]+\\s*", " ").replace("*/", "* /")
+    def indentation(line: String): String = line.takeWhile(character => character == ' ' || character == '\t')
+    lines.zipWithIndex.map { case (line, index) =>
+      val (code, carriageReturn) = if (line.endsWith("\r")) (line.dropRight(1), "\r") else (line, "")
+      val atLine = comments.flatMap(_.get(index + 1))
+      val definitions = atLine.flatMap(_.definitions).map(definition => " " + comment(definition))
+      // The comments on lines of their own are indented like the line that they follow, or like the next line with
+      // text if that one is indented more: they are then in a block that the line opens, e.g. the body of a member.
+      lazy val indented = {
+        val own = indentation(code)
+        lines.iterator.drop(index + 1).find(_.trim.nonEmpty).map(indentation)
+          .filter(next => next.length > own.length && next.startsWith(own)).getOrElse(own)
+      }
+      val states = atLine.flatMap(_.states).map(state => "\n" + indented + comment(state) + carriageReturn)
+      code + definitions.mkString + carriageReturn + states.mkString
+    }.mkString("\n")
+  }
 
   def sourceName(node: ast.Node): Option[String] = sourceNameFinder.flatMap(_(node))
 
@@ -528,6 +638,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   @elidable(INFO)
   def openScope(s: DataRecord): Int = {
     s.id = log.freshUid()
+    s match {
+      // The state in which the body of the member starts is a logged state like the states after statements: the
+      // chunks of its heap are recorded as the holders of their values, for the statement that opens the body.
+      case begin: BeginRecord if begin.state != null =>
+        whenEnabled { bodyStartNode.foreach(populateSnaps(begin.state, _, pathConditions(begin))) }
+      case _ =>
+    }
     // the record is formatted with the holders of snapshots on its own path
     snapsAtRecord(s.id) = (snaps, pathEnd)
     s match {
@@ -767,6 +884,15 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   /** The types of the source of the variables that a front end reports ([[SymbExLogger.sourceTypeFinder]]), by the
     * encoded names of the variables. */
   private val variableTypes = TrieMap[String, String]()
+  /** The types of the source of the empty collections that were evaluated, by the sorts of the collections: what the
+    * front end reports for the nodes that they are evaluated from ([[SymbExLogger.sourceTypeFinder]]), `None` for a
+    * node that it reports no type for. A term does not say which node it comes from: the empty sequence of integers
+    * is one term, whatever type of integers the source gives its elements. */
+  private val emptyCollectionTypes = TrieMap[(Sort, Option[String]), Unit]()
+  /** The same for the sequences with elements that were evaluated, e.g. `seq[int32]{x}`. A sequence with elements is
+    * a term of its own (`SeqSingleton`, and one appended for each further element), so the types of empty
+    * collections do not make its type ambiguous, nor the other way round. */
+  private val sequenceLiteralTypes = TrieMap[(Sort, Option[String]), Unit]()
   // What the results of the member that have no name in the source are called, by their encoded names
   // (registerUnnamedResults).
   private val unnamedResults = TrieMap[String, String]()
@@ -956,11 +1082,21 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     } variableNames.update(encodedName, sourceName)
     for {
       finder <- SymbExLogger.sourceTypeFinder
-      sourceType <- finder(node)
+      sourceType <- finder(node, member)
     } variableTypes.update(encodedName, sourceType)
     if (SymbExLogger.variableRole.flatMap(_(node)).contains(VariableRole.Address)) {
       addressVariables.update(encodedName, ())
     }
+  }
+
+  /** Records the type of the source of the empty collection `collection` that `node` is evaluated to. */
+  def registerEmptyCollection(node: ast.Node, collection: Term): Unit = whenEnabled {
+    emptyCollectionTypes.update((collection.sort, SymbExLogger.sourceTypeFinder.flatMap(_(node, member))), ())
+  }
+
+  /** Records the type of the source of the sequence with elements `sequence` that `node` is evaluated to. */
+  def registerSequenceLiteral(node: ast.Node, sequence: Term): Unit = whenEnabled {
+    sequenceLiteralTypes.update((sequence.sort, SymbExLogger.sourceTypeFinder.flatMap(_(node, member))), ())
   }
 
   def registerVariables(node: ast.Node): Unit = whenEnabled {
@@ -1034,9 +1170,11 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     else if (operand.headOption.exists("*-+!^".contains(_))) "(" + operand + ")"
     else operand
 
-  /** How the source applies the predicate or function that `node` declares or applies, if it has a name there. */
+  /** How the source of this logger's member applies the predicate or function that `node` declares or applies, if
+    * it has a name there ([[SymbExLogger.sourceNameInMember]]). */
   private def sourceMember(node: ast.Node): Option[SourceMember] =
-    SymbExLogger.sourceName(node).map(SourceMember(_, SymbExLogger.hasReceiver.exists(_(node))))
+    SymbExLogger.sourceNameInMember.fold(SymbExLogger.sourceName(node))(_(node, member))
+      .map(SourceMember(_, SymbExLogger.hasReceiver.exists(_(node))))
 
   /** `member` applied to `arguments` as in the source: `name(arguments)`, or `receiver.name(arguments)` if the
     * first argument is the receiver. */
@@ -1063,6 +1201,67 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case _ => None
     }
   }
+
+  /** What a value `v` of an interface type ([[InterfaceValue]]) holds, unboxed to a type that it can have:
+    * `unbox(get0of2(v))`, which Gobra takes for a type assertion (InterfaceEncoding: VALUE_OF). Matches `v`. */
+  private object Unboxed {
+    def unapply(term: Term): Option[Term] = term match {
+      case App(DomainFun(unbox, _, _), Seq(App(DomainFun(first, _, _), Seq(value))))
+          if unbox.name.startsWith("unbox_Poly[") && first.name.startsWith("get0of2[") =>
+        Some(value)
+      case _ => None
+    }
+  }
+
+  /** The dynamic type of a value `v` of an interface type ([[InterfaceValue]]): the second part of its pair,
+    * `get1of2(v)`, which only an interface value has of the sort of encoded types (InterfaceEncoding: TYPE_OF).
+    * Matches `v`. */
+  private object DynamicTypeOf {
+    def unapply(term: Term): Option[Term] = term match {
+      case App(DomainFun(part, _, _), Seq(value)) if part.name == "get1of2[Types]" => Some(value)
+      case _ => None
+    }
+  }
+
+  /** A field of a struct value that the heap does not hold: Gobra encodes such a value as the tuple of the values
+    * of its fields, `tupleN(fields)`, and its field with index I as `getIofN(value)` (StructEncoding). Matches I and
+    * `value`. */
+  private object TupleField {
+    private val Getter = """get(\d+)of\d+\[.*""".r
+    def unapply(term: Term): Option[(Int, Term)] = term match {
+      case App(DomainFun(id, _, _), Seq(value)) =>
+        id.name match {
+          case Getter(index) => Some((index.toInt, value))
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  private val TuplePattern = """tuple\d+\[.*""".r
+
+  /** The values of the fields of the struct value `value` ([[TupleField]]), if it is built from them: `value` is
+    * the tuple, or a temporary of the encoding that the path conditions define as it ([[withoutTemporaries]]). */
+  private def tupleFields(value: Term, pcs: InsertionOrderedSet[Term]): Option[Seq[Term]] =
+    withoutTemporaries(value, pcs) match {
+      case App(DomainFun(id, _, _), fields) if TuplePattern.matches(id.name) => Some(fields)
+      // a field that is a struct value itself
+      case TupleField(index, struct) => tupleFields(struct, pcs).flatMap(_.lift(index)).flatMap(tupleFields(_, pcs))
+      case _ => None
+    }
+
+  /** What the path conditions define `term` as, if it is a temporary of the encoding ([[definitionOfTemporary]])
+    * with an address that no variable of the program has: the address of a field, or of a variable that the program
+    * has as a function ([[variableRoleOf]]). Gobra copies the address of a struct before it accesses the fields of
+    * the struct: the address of a field that is a struct (`fn$$1 := ShStructget0of2(fn$$0)`), and the address of a
+    * global variable (`fn$$0 := c_G()`). The definition can have further temporaries: it is not returned without
+    * them ([[withoutTemporaries]]), because the names of the source belong to the applications that the program has,
+    * e.g. the name of a field to `ShStructget0of2(fn$$0)`. */
+  private def addressOfTemporary(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Option[Term] =
+    definitionOfTemporary(term, pcs).filter { _ =>
+      val address = withoutTemporaries(term, pcs)
+      isFieldAddress(address) || variableRoleOf(address, state).contains(VariableRole.Address)
+    }
 
   /** An application of a domain function by its encoded name, e.g. to show both parts of an [[InterfaceValue]]. */
   private def formatEncodedApplication(term: Term, state: State, pcs: InsertionOrderedSet[Term]): String = term match {
@@ -1167,6 +1366,23 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     case sorts.Map(keys, values) => "dict[" + sourceType(keys) + "]" + sourceType(values)
     case _ => sort.toString
   }
+
+  /** The type of an empty collection of sort `sort`: the type of the source if all empty collections of that sort
+    * that were evaluated have the same one, e.g. `seq[int32]`, and otherwise the type of Gobra for the sort
+    * ([[sourceType]]). */
+  private def emptyCollectionType(sort: Sort): String = literalType(sort, emptyCollectionTypes)
+
+  /** The type of a sequence with elements of sort `sort`, e.g. `seq[int32]` for `seq[int32]{x}`: decided as for an
+    * empty collection ([[emptyCollectionType]]), by the sequences with elements that were evaluated. */
+  private def sequenceLiteralType(sort: Sort): String = literalType(sort, sequenceLiteralTypes)
+
+  /** The type of the source that the literals of sort `sort` that were evaluated have, if `types` has one type for
+    * them, else the type of Gobra for the sort ([[sourceType]]). */
+  private def literalType(sort: Sort, types: TrieMap[(Sort, Option[String]), Unit]): String =
+    types.keys.collect { case (`sort`, written) => written }.toSeq match {
+      case Seq(Some(written)) => written
+      case _ => sourceType(sort)
+    }
 
   /** The name of a variable that a quantifier binds. A temporary of the encoding ([[SymbExLogger.isTemporaryName]])
     * keeps its encoded name: the front end names it after the node of the source that it was generated for, e.g.
@@ -1385,6 +1601,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == "$t" =>
         // field of a struct, opaque snappy that came from the precondition
         formatHeldValue(term, state, pcs)(formatSingletonValue(term, state, pcs).getOrElse(notHeld(term)))
+      case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == wildcardAmount =>
+        // A wildcard amount: Silicon gives a permission that is written as a wildcard, `acc(x, _)`, a fresh positive
+        // amount of its own (`freshARP`), and Gobra writes it as a wildcard too.
+        "_"
       case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name.contains("$") && !prefix.name.startsWith("fn$$") =>
         // field of a struct if it has been re-assigned
         formatHeldValue(term, state, pcs) {
@@ -1394,6 +1614,11 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
             "\uD83D\uDC09" + term.toString + "\uD83D\uDC09" // HIC SUNT DRACONES
           }
         }
+      case _: Var if addressOfTemporary(term, state, pcs).isDefined =>
+        // a temporary of the encoding that is defined as an address which no variable has: the address of a field,
+        // where the temporary carries the source name of the struct that the field is in, or of a variable that
+        // is a function
+        formatTerm(addressOfTemporary(term, state, pcs).get, state, pcs)
       case Var(SuffixedIdentifier(prefix, _, _), _, _) =>
         // variable access
         val nameOfEqualVariable =
@@ -1450,20 +1675,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         // Gobra encodes `nil` of a pointer to a struct as the default value of the shared struct.
         "nil"
       case App(HeapDepFun(id, argSorts, resultSort), args) =>
-        val source = functionApps.get(term)
-        // Opaque calls may use a limited backend symbol. The recorded application
-        // still identifies the original declaration without parsing that symbol.
-        val declarationName = source.collect { case call: ast.FuncApp => call.funcname }.getOrElse(id.name)
-        val declaration = state.program.findFunctionOptionally(declarationName)
-        val member = source.flatMap(sourceMember).orElse(declaration.flatMap(sourceMember))
-        // A front end can encode a variable of the source as a function, e.g. Gobra a global variable: an
-        // application of it is the variable or its address, and not a call.
-        val role = SymbExLogger.variableRole.flatMap { roleOf =>
-          source.flatMap(roleOf).orElse(declaration.flatMap(roleOf))
-        }
-        (role, member) match {
+        val member = functionApps.get(term).flatMap(sourceMember)
+          .orElse(appliedFunction(term, state).flatMap(sourceMember))
+        (variableRoleOf(term, state), member) match {
           case (Some(VariableRole.Value), Some(variable)) => variable.name
           case (Some(VariableRole.Address), Some(variable)) => addressOf(variable.name)
+          // a variable that the source of the member has no name for, e.g. one that Go declares as `_`
+          case (Some(_), None) => "\uD83E\uDD81" + term.toString + "\uD83E\uDD81" // HIC SUNT LEONES
           case _ =>
             // the first argument is the snapshot of the function's precondition
             val application = formatEncodingFunction(term, args.drop(1), state, pcs).getOrElse(
@@ -1492,23 +1710,27 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case InterfaceValue(_, value, _) =>
         // a value of the source in a value of an interface type: the source converts it where one is expected
         formatTerm(value, state, pcs)
-      case App(DomainFun(unbox, _, _), Seq(App(DomainFun(first, _, _), Seq(InterfaceValue(_, value, _)))))
-          if unbox.name.startsWith("unbox_Poly[") && first.name.startsWith("get0of2[") =>
+      case Unboxed(InterfaceValue(_, value, _)) =>
         // what such an interface value holds, e.g. the receiver in the body of an unfolded predicate
         formatTerm(value, state, pcs)
       case App(DomainFun(part, _, _), Seq(InterfaceValue(boxed, _, _))) if part.name.startsWith("get0of2[") =>
         formatTerm(boxed, state, pcs)
-      case App(DomainFun(part, _, _), Seq(InterfaceValue(_, _, dynamicType))) if part.name.startsWith("get1of2[") =>
-        formatTerm(dynamicType, state, pcs)
+      case DynamicTypeOf(InterfaceValue(_, _, dynamicType)) => formatTerm(dynamicType, state, pcs)
+      case DynamicTypeOf(value) => "typeOf(" + formatTerm(value, state, pcs) + ")"
+      case TupleField(index, value) if tupleFields(value, pcs).exists(_.isDefinedAt(index)) =>
+        // a field of a struct value that is built from the values of its fields is the value of that field
+        formatTerm(tupleFields(value, pcs).get(index), state, pcs)
       case App(DomainFun(id, argSorts, resultSort), args) =>
         // the getter of a field of a shared struct is the address of the field: its value is what the heap holds
         formatStructField(term, state, pcs).map(addressOf)
           .orElse(formatAdtFunction(term, state, pcs))
           .orElse(formatCollectionFunction(term, state, pcs))
+          // a type as a value of the source is a type expression
+          .orElse(formatType(term, state).map("type[" + _ + "]"))
           .getOrElse {
           id.name + "(" + args.map(formatTerm(_, state, pcs)).mkString(", ") + ")"
         }
-      case Quantification(Forall, vars, body, trigger, name, isGlobal, weight) =>
+      case Quantification(q, vars, body, trigger, name, isGlobal, weight) =>
         // Bound variables are not in the store, so the Var case below would print them like earlier versions
         // (`old(i)`, or `in(i)` in a loop). They are printed as placeholders first, and then get their name of the
         // source ([[boundVariableName]]), with a number appended if the body has that name for something else:
@@ -1520,7 +1742,8 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
             case Var(SuffixedIdentifier(prefix, _, _), _, _) => boundVariableName(prefix.name)
             case variable => boundVariableName(variable.id.name)
           })
-        "forall " + declarations.mkString(", ") + " :: (" + named + ")"
+        val qString = if (q == Forall) { "forall" } else { "exists" }
+        qString + " " + declarations.mkString(", ") + " :: (" + named + ")"
       case Plus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " + " + formatTerm(p1, state, pcs) + ")"
       case Minus(p0, p1) => "(" + formatTerm(p0, state, pcs) + " - " + formatTerm(p1, state, pcs) + ")"
       case Times(p0, p1) => "(" + formatTerm(p0, state, pcs) + " * " + formatTerm(p1, state, pcs) + ")"
@@ -1558,12 +1781,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case FractionPerm(n, d) => "(" + formatTerm(n, state, pcs) + "/" + formatTerm(d, state, pcs) + ")"
       case PermPlus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "+" + formatTerm(p1, state, pcs) + ")"
       case PermMinus(p0, p1) => "(" + formatTerm(p0, state, pcs) + "-" + formatTerm(p1, state, pcs) + ")"
+      case PermTimes(p0, p1) => "(" + formatTerm(p0, state, pcs) + "*" + formatTerm(p1, state, pcs) + ")"
       case PermIntDiv(p, divisor) => "(" + formatTerm(p, state, pcs) + "/" + formatTerm(divisor, state, pcs) + ")"
       case PermLess(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<" + formatTerm(p1, state, pcs) + ")"
       case PermAtMost(p0, p1) => "(" + formatTerm(p0, state, pcs) + "<=" + formatTerm(p1, state, pcs) + ")"
       case SeqRanged(p0, p1) => "[" + formatTerm(p0, state, pcs) + ".." + formatTerm(p1, state, pcs) + "]"
-      case SeqNil(elementsSort) => "nil"
-      case SeqSingleton(p) => "[" + formatTerm(p, state, pcs) + "]"
+      case SeqNil(_) => emptyCollectionType(term.sort) + "{}"
+      case SeqSingleton(p) => sequenceLiteralType(term.sort) + "{" + formatTerm(p, state, pcs) + "}"
       case SeqAppend(p0, p1) => "(" + formatTerm(p0, state, pcs) + " ++ " + formatTerm(p1, state, pcs) + ")"
       case SeqDrop(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + ":]"
       case SeqTake(p0, p1) => "(" + formatTerm(p0, state, pcs) + ")[:" + formatTerm(p1, state, pcs) + "]"
@@ -1579,6 +1803,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         // Gobra's update of a sequence, `s[i = v]`
         "(" + formatTerm(p0, state, pcs) + ")[" + formatTerm(p1, state, pcs) + " = " + formatTerm(p2, state, pcs) + "]"
       case SeqIn(p0, p1) => "(" + formatTerm(p1, state, pcs) + " elem " + formatTerm(p0, state, pcs) + ")"
+      case EmptySet(_) => emptyCollectionType(term.sort) + "{}"
+      case SetAdd(p0, p1) => "(" + formatTerm(p0, state, pcs) + " union {" + formatTerm(p1, state, pcs) + "})"
+      case SetDifference(p0, p1) => "(" + formatTerm(p0, state, pcs) + " setminus " + formatTerm(p1, state, pcs) + ")"
+      case SetIn(p0, p1) => "(" + formatTerm(p0, state, pcs) + " elem " + formatTerm(p1, state, pcs) + ")"
+      case SetIntersection(p0, p1) => "(" + formatTerm(p0, state, pcs) + " intersection " + formatTerm(p1, state, pcs) + ")"
+      case SetUnion(p0, p1) => "(" + formatTerm(p0, state, pcs) + " union " + formatTerm(p1, state, pcs) + ")"
+      case SingletonSet(p) => "set[]{" + formatTerm(p, state, pcs) + "}"
       case App(taken: Macro, _) =>
         // An amount that Silicon took from a chunk and that is not written out ([[writtenOut]]): its name, without
         // its arguments, e.g. the encoded location of a quantified chunk that it was taken at.
@@ -1636,6 +1867,24 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       }
     case _ => None
   }
+
+  /** The function of the Viper program that `application` applies. An opaque call may use a limited backend
+    * symbol: the application of the program that was recorded for the term still names the function, without
+    * parsing that symbol. */
+  private def appliedFunction(application: Term, state: State): Option[ast.Function] = application match {
+    case App(function: HeapDepFun, _) =>
+      state.program.findFunctionOptionally(
+        functionApps.get(application).collect { case call: ast.FuncApp => call.funcname }.getOrElse(function.id.name))
+    case _ => None
+  }
+
+  /** What `application` has of a variable of the source, if a front end encodes the variable as the function that
+    * it applies ([[SymbExLogger.variableRole]]), e.g. Gobra a global variable: the application is the variable or
+    * its address then, and not a call. */
+  private def variableRoleOf(application: Term, state: State): Option[VariableRole] =
+    SymbExLogger.variableRole.flatMap { roleOf =>
+      functionApps.get(application).flatMap(roleOf).orElse(appliedFunction(application, state).flatMap(roleOf))
+    }
 
   /** What the function of the Viper program that `application` applies denotes in a front end's encoding, e.g. of
     * slices and arrays ([[SymbExLogger.functionRole]]). A function can be applied by its limited version, which
@@ -1736,9 +1985,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case None => formatTerm(term, state, pcs)
     }
 
-  /** An application of a function of a front end's encoding of slices and arrays ([[functionRoleOf]]) in Gobra's
-    * syntax: a sum, a slice expression `s[low:high]` or `s[low:high:max]`, the conversion `seq(...)` of a slice or an
-    * array, and `nil`. `arguments` are the arguments of the Viper function without the snapshot of its
+  /** An application of a function of a front end's encoding of slices, arrays and interfaces ([[functionRoleOf]]) in
+    * Gobra's syntax: a sum, a slice expression `s[low:high]` or `s[low:high:max]`, the conversion `seq(...)` of a
+    * slice or an array, `nil`, the value that an assertion returns, e.g. a type assertion `v.(T)`, and the dynamic
+    * type `typeOf(v)`. `arguments` are the arguments of the Viper function without the snapshot of its
     * precondition. An array that a pointer points to has no syntax of its own: it is marked unknown, so that the
     * path conditions that mention it are left out. None if the function has no role or the arguments do not fit
     * it. */
@@ -1753,8 +2003,48 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         Some(formatOperand(operand, state, pcs) + "[" + (Seq(low, high) ++ bounds).map(formatTerm(_, state, pcs)).mkString(":") + "]")
       case (Some(FunctionRole.NilValue), Seq()) => Some("nil")
       case (Some(FunctionRole.PointedArray), _) => Some("🦁" + term.toString + "🦁") // HIC SUNT LEONES
+      case (Some(FunctionRole.Asserted), Seq(condition, value)) =>
+        Some(formatTypeAssertion(condition, value, state, pcs).getOrElse(formatTerm(value, state, pcs)))
+      case (Some(FunctionRole.DynamicType), Seq(value)) => Some("typeOf(" + formatTerm(value, state, pcs) + ")")
       case _ => None
     }
+
+  /** The type assertion `v.(T)` that Gobra checks with `condition` before it takes `value` ([[FunctionRole.Asserted]];
+    * InterfaceEncoding: R[ e.(T) ] -> assert behavioralSubtype(TYPE_OF([e]), T); VALUE_OF([e], [T])): `condition`
+    * states that the dynamic type of `v` implements T ([[DomainFunctionRole.Subtype]]), and `value` is `v` itself if
+    * T is an interface type, else what `v` holds ([[Unboxed]]). None for other assertions, for a `v` that converts a
+    * value of the source, which the source has as the value ([[InterfaceValue]]) and whose assertion is the value,
+    * and for a type T that has no syntax ([[formatType]]). */
+  private def formatTypeAssertion(condition: Term, value: Term, state: State, pcs: InsertionOrderedSet[Term])
+                                 : Option[String] =
+    for {
+      Seq(dynamicType, asserted) <- argumentsOf(condition, DomainFunctionRole.Subtype, state)
+      interfaceValue <- dynamicTypeOf(dynamicType, state)
+      if InterfaceValue.unapply(interfaceValue).isEmpty
+      if value == interfaceValue || Unboxed.unapply(value).contains(interfaceValue)
+      typ <- formatType(asserted, state)
+    } yield selectedFrom(formatTerm(interfaceValue, state, pcs)) + ".(" + typ + ")"
+
+  /** The value `v` of an interface type whose dynamic type `term` is: `get1of2(v)` ([[DynamicTypeOf]]), or the
+    * application of a function that also states the interface type that `v` has ([[FunctionRole.DynamicType]]). */
+  private def dynamicTypeOf(term: Term, state: State): Option[Term] = term match {
+    case DynamicTypeOf(value) => Some(value)
+    case _ => argumentsOf(term, FunctionRole.DynamicType, state).collect { case Seq(value) => value }
+  }
+
+  /** The type of the source that `term` encodes ([[DomainFunctionRole.Type]]) as the source writes it, e.g. `*Cell`:
+    * its syntax with the types that it is built from. None if it, or a type that it is built from, has no syntax. */
+  private def formatType(term: Term, state: State): Option[String] = term match {
+    case App(function: DomainFun, arguments) =>
+      domainFunctionRoleOf(function, state).collect {
+        case DomainFunctionRole.Type(syntax) if syntax.size == arguments.size + 1 => syntax
+      }.flatMap { syntax =>
+        val types = arguments.flatMap(formatType(_, state))
+        Option.when(types.size == arguments.size)(
+          syntax.head + types.zip(syntax.tail).map { case (typ, part) => typ + part }.mkString)
+      }
+    case _ => None
+  }
 
   /** Gobra's `shStructDefault_<fields>()` (StructEncoding's default of a shared struct `T@`), which is how Gobra
     * encodes `nil` of type `*T` for a struct type T (PointerEncoding: [nil: *T°] -> [dflt(T@)]). It takes no
@@ -1840,18 +2130,77 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   /** A chunk of a field for which the source has no expression, by its encoding. */
   private def formatEncodedField(chunk: BasicChunk): String = "{" + chunk.args.head.toString + "}#" + chunk.id.name
 
-  /** Whether `chunk` holds what a source variable has when it is declared: the variable is one whose address a
-    * variable of the program has ([[VariableRole.Address]]), and no chunk for it has held a value on this path yet.
+  /** Whether `chunk`, which the state after `node` holds, holds what a source variable has when it is declared:
+    * the variable is one whose address a variable of the program has ([[VariableRole.Address]]), `chunk` is for
+    * the variable or, if that is a struct, for one of its fields ([[structAddress]]), and no chunk for the location
+    * has held a value on this path yet.
     * The first assignment replaces that value, and like what other variables have when they are declared
     * ([[ignoreTerm]]), it is ignored: the statements that the encoding declares and assigns the variable with have
     * the same position, so the two values would get the same name once neither is held any more. As for other
-    * variables, this does not go for a variable that the source assigns in place of a result. */
-  private def holdsDeclaredValue(chunk: BasicChunk): Boolean = chunk.args match {
-    case Seq(Var(SuffixedIdentifier(prefix, _, _), _, _)) if chunk.resourceID == FieldID =>
-      addressVariables.contains(prefix.name) && !resultVariables.contains(prefix.name) &&
-        !snaps.valuesIterator.exists { case (holder, _) => isSameLocation(holder, chunk) }
+    * variables, this does not go for a variable that the source assigns in place of a result.
+    *
+    * A variable whose address is a function of the program ([[variableRoleOf]]), e.g. a global variable of Gobra,
+    * can be used by every member, but only one declares it: the one with the statement that allocates the variable,
+    * which a front end generates from the declaration, at the position of the function. That is `node` then. In
+    * other members, the first chunk for the variable comes from a specification, and holds an ordinary value.
+    *
+    * The encoding reaches the fields of a struct through copies of its address, so the locations are compared
+    * without these temporaries ([[withoutTemporaries]]), by the path conditions `pcs` of the state. */
+  private def holdsDeclaredValue(chunk: BasicChunk, node: ast.Node, state: State,
+                                 pcs: InsertionOrderedSet[Term]): Boolean =
+    chunk.resourceID == FieldID && {
+      val location = chunk.args.map(withoutTemporaries(_, pcs))
+      val isDeclared = structAddress(location.head) match {
+        // a temporary of the encoding is not a variable of the source: e.g. the struct that `new` allocates, whose
+        // fields are not assigned again. Its name can be the one of a temporary in the body of a predicate that
+        // has the address of a struct, which is registered when the predicate is unfolded.
+        case Var(SuffixedIdentifier(prefix, _, _), _, _) =>
+          addressVariables.contains(prefix.name) && !resultVariables.contains(prefix.name) &&
+            !SymbExLogger.isTemporaryName(prefix.name)
+        case variable if variableRoleOf(variable, state).contains(VariableRole.Address) =>
+          (appliedFunction(variable, state).map(_.pos), node) match {
+            case (Some(declared: ast.AbstractSourcePosition), statement: ast.Positioned) => statement.pos == declared
+            case _ => false
+          }
+        case _ => false
+      }
+      isDeclared && !snaps.valuesIterator.exists { case (holder, _) =>
+        holder.resourceID == FieldID && holder.id == chunk.id &&
+          holder.args.map(withoutTemporaries(_, pcs)) == location
+      }
+    }
+
+  /** The address of the struct that `location` is in: a field of the struct, or of a struct that is a field of it.
+    * Another address is its own, e.g. the address of a variable. */
+  @tailrec
+  private def structAddress(location: Term): Term = location match {
+    case App(_, Seq(struct)) if isFieldAddress(location) => structAddress(struct)
+    case _ => location
+  }
+
+  /** Whether `term` is the address of a field of a struct ([[formatStructField]]). */
+  private def isFieldAddress(term: Term): Boolean = term match {
+    case App(DomainFun(id, _, _), Seq(_)) => ShStructPattern.matches(id.name)
     case _ => false
   }
+
+  /** `term` without the temporaries of the encoding that the path conditions define: an assignment to a temporary
+    * adds an equality that defines it, and the temporary is replaced by what it is defined as. E.g. Gobra copies
+    * the address of a struct before it accesses the fields (`fn$$0 := c_V1`), and so the address of a field that is
+    * a struct (`fn$$1 := ShStructget0of2(fn$$0)`) and a struct value that it assigns (`fn$$2 := tuple2(v, 0)`). */
+  private def withoutTemporaries(term: Term, pcs: InsertionOrderedSet[Term], replaced: Set[Term] = Set.empty): Term =
+    term.transform {
+      // a temporary that is being `replaced` already is defined through itself, e.g. two that are equal to each other
+      case temporary: Var if !replaced(temporary) =>
+        definitionOfTemporary(temporary, pcs).fold[Term](temporary)(withoutTemporaries(_, pcs, replaced + temporary))
+    }()
+
+  /** What the path conditions define `term` as, if it is a temporary of the encoding: the assignment to it adds an
+    * equality that defines it. */
+  private def definitionOfTemporary(term: Term, pcs: InsertionOrderedSet[Term]): Option[Term] =
+    Option.when(SymbExLogger.isFreshNameVar(term) || SymbExLogger.isBigNVar(term))(term).flatMap { temporary =>
+      pcs.iterator.collectFirst { case BuiltinEquals(`temporary`, definition) => definition }
+    }
 
   /** Whether the chunk that holds `snap` is recorded so that `snap` can be printed as a value: `snap` is a value
     * that Silicon made up, or a part of a snapshot in the sort of a value. */
@@ -1883,16 +2232,31 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     }
   }
 
-  def populateSnaps(state: State, node: ast.Node): Unit = {
+  /** Records `chunk` as the holder of its value after `node`, unless a chunk held that value on this path before:
+    * whether it is recorded now. What a variable has when it is declared is ignored ([[holdsDeclaredValue]]). */
+  private def recordHolder(chunk: BasicChunk, node: ast.Node, state: State, pcs: InsertionOrderedSet[Term]): Boolean =
+    !snaps.contains(chunk.snap) && {
+      if (holdsDeclaredValue(chunk, node, state, pcs)) termsToIgnore += chunk.snap
+      snaps += chunk.snap -> (chunk, node)
+      true
+    }
+
+  /** A chunk of a quantified field that is for a single location, as a chunk of that location: it holds the value
+    * that its field value function has there. Silicon has such a chunk for every location of a field that is
+    * quantified somewhere in the program, e.g. for a variable of the type of the elements of an array. */
+  private def singleLocation(chunk: QuantifiedFieldChunk): Option[BasicChunk] = chunk.singletonRcvr.map { receiver =>
+    BasicChunk(FieldID, chunk.id, Seq(receiver), None, chunk.valueAt(receiver), None,
+      chunk.perm.replace(`?r`, receiver), None)
+  }
+
+  def populateSnaps(state: State, node: ast.Node,
+                    pcs: InsertionOrderedSet[Term] = InsertionOrderedSet.empty): Unit = {
     whenEnabled { registerParameterCopy(state, node) }
     for (chunk <- state.h.values) {
       chunk match {
         case basicChunk: BasicChunk =>
           def addToSnaps(): Unit = {
-            if (!snaps.contains(basicChunk.snap)) {
-              if (holdsDeclaredValue(basicChunk)) termsToIgnore += basicChunk.snap
-              snaps += basicChunk.snap -> (basicChunk, node)
-            } else {
+            if (!recordHolder(basicChunk, node, state, pcs)) {
               // Two chunks with the same snap may differ in permission amounts. On one path they are the same
               // otherwise, unless the value passes from one chunk to another: when a predicate instance is folded
               // again through another variable, or when a predicate is unfolded whose body is a single resource.
@@ -1921,7 +2285,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
               if (!snaps.contains(basicChunk.snap)) snaps += basicChunk.snap -> (basicChunk, node)
             case _ =>
           }
-        case quantifiedChunk: QuantifiedFieldChunk => whenEnabled { recordQuantifiedChunk(quantifiedChunk, node) }
+        case quantifiedChunk: QuantifiedFieldChunk => whenEnabled {
+          recordQuantifiedChunk(quantifiedChunk, node)
+          singleLocation(quantifiedChunk).foreach(recordHolder(_, node, state, pcs))
+        }
         case _ =>
       }
     }
@@ -2461,12 +2828,36 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case _ => false
     }
 
+  /** The sort of the predicate instances that Viper's termination plugin uses for a measure `decreases P(args)`:
+    * it stores the instance of a method's measure in a variable of this sort, `P_<hash> == PI_P(args)`, and relates
+    * the instances of calls to it with `nestedPredicates`. None of this is source code. */
+  private val predicateInstanceSort = sorts.UserSort(Identifier("PredicateInstance"))
+
+  /** Whether `term` mentions a predicate instance of the termination plugin ([[predicateInstanceSort]]). */
+  private def mentionsPredicateInstance(term: Term): Boolean =
+    term.existsDefined { case t if t.sort == predicateInstanceSort => }
+
+  /** Whether `term` applies the function with which Silicon states that the precondition of a function holds for
+    * its arguments, `f%precondition`: Silicon assumes one for each application of `f` that it evaluates, and for an
+    * application in a quantifier it assumes a quantifier of its own that states it. None of this is source code. */
+  private def appliesPrecondition(term: Term): Boolean =
+    term.existsDefined { case App(function, _) if function.id.name.endsWith("%precondition") => }
+
+  /** The name of the fresh amount that Silicon gives a permission that is written as a wildcard (`freshARP`). */
+  private val wildcardAmount = "$k"
+
+  /** Whether `term` mentions the amount of a wildcard ([[wildcardAmount]]). Silicon states facts of its own about such
+    * an amount, e.g. that it is positive, and the source cannot write them: Gobra's wildcard `_` only stands for the
+    * amount of an access. */
+  private def mentionsWildcardAmount(term: Term): Boolean =
+    term.existsDefined { case Var(SuffixedIdentifier(prefix, _, _), _, _) if prefix.name == wildcardAmount => }
+
   def isPCVisible(term: Term, state: State, pcs: InsertionOrderedSet[Term]): Boolean = {
-    !termsToIgnore(term) && (
+    !termsToIgnore(term) && !mentionsPredicateInstance(term) && !appliesPrecondition(term) &&
+      !mentionsWildcardAmount(term) && (
     term match {
       case App(app, _) =>
-        !app.id.name.endsWith("%trigger") && !app.id.name.endsWith("%precondition") &&
-          !app.id.name.startsWith("joined_unfolding") && !isLetvar(app.id)
+        !app.id.name.endsWith("%trigger") && !app.id.name.startsWith("joined_unfolding") && !isLetvar(app.id)
       case Combine(_, _) => false
       case First(_) => false
       case Second(_) => false
@@ -2494,10 +2885,18 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
       case AtMost(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
       case Greater(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
       case AtLeast(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case PermLess(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case PermAtMost(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
       case Not(p) => isPCVisible(p, state, pcs)
       case Or(ts) => ts.map(isPCVisible(_, state, pcs)).reduce((x, y) => x && y)
       case And(ts) => ts.map(isPCVisible(_, state, pcs)).reduce((x, y) => x && y)
       case Implies(p0, p1) => isPCVisible(p0, state, pcs) && isPCVisible(p1, state, pcs)
+      case Lookup(_, valueMap, at) =>
+        // Silicon reads a quantified field that has several chunks from a summary of them ([[recordSummary]]): at
+        // the location of a chunk for that location alone ([[singleLocation]]), it is the value that the chunk holds
+        !summaries.get(valueMap).exists(_.exists { chunk =>
+          chunk.singletonRcvr.contains(at) && termsToIgnore(chunk.valueAt(at))
+        })
       case _ => true
     } )
   }
@@ -2510,15 +2909,45 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
 
   import SourceAnnotation._
 
-  /** `source`, the text of the file that declares this logger's member, with a line comment added to every line at
-    * which a logged statement of the member ends. Only the records of the states after statements
-    * ([[AfterExecuteRecord]]) are logged, and of those the ones that [[SymbExLogger.isRecordLogged]] accepts (all
-    * of them if no front end has set it) and that end at a line of the member's file.
+  /** `source`, the text of the file that declares this logger's member, with comments added after the line that
+    * opens the body of the member and after every line at which a logged statement of the member ends. Two kinds
+    * of states are logged, if their line is one of the member's file. The state in which the body starts
+    * ([[BeginRecord]]), i.e. the one that the precondition gives, is logged at the line at which the source opens
+    * the body ([[bodyStartLine]]): for a function of Go, the line of its opening brace. The states after
+    * statements ([[AfterExecuteRecord]]) are logged at the lines at which the statements end: of those, only the
+    * ones that [[SymbExLogger.isRecordLogged]] accepts (all of them if no front end has set it). No state is logged
+    * above the line that opens the body: a statement that ends there, e.g. the copy of a receiver in a signature
+    * that spans several lines, is logged at that line. The chunks of both kinds of states are recorded as the
+    * holders of their values ([[populateSnaps]]): for the state in which the body starts, with the statement that
+    * opens the body ([[bodyStartNode]]), so that a value which that state holds is named at that line.
     *
-    * The comment of a line shows the state after its statement as `{heap: [...], pcs_added: [...]}`: all chunks of
-    * the heap ([[formatChunks]]) and the path conditions that were added since the logged statement before it
-    * ([[formatPCs]]), which for the first logged statement are all path conditions. Consecutive logged statements
-    * that end at the same line are shown as one statement, by the state after the last of them.
+    * Two comments show the state of a line, each on a line of its own after that line. They are indented like the
+    * line, or like the next line with text if that one is indented more, as the first line of a body is after the
+    * line that opens the body. They are written like an assertion of the source, as a conjunction
+    * ([[conjunction]]):
+    * {{{
+    *   // permissions held: acc(&c.value) && list(n)
+    *   // path conditions added: 0 <= c.value && c.value <= x
+    * }}}
+    * The first one has all chunks of the heap ([[formatChunks]]), and the second one the path conditions that were
+    * added since the logged state before it ([[formatPCs]]), which for the first logged state are all path
+    * conditions: for the state in which the body starts, those of the precondition. `true`, the conjunction of
+    * nothing, stands for a heap without chunks, and for no added path conditions. Consecutive logged states of the
+    * same line are shown as one state, the last of them: those after several statements that end at the line, and
+    * also the state in which the body starts and the one after a statement that ends at the line that opens it.
+    *
+    * An error that the verification reports ([[reportedErrors]]) is logged at the line at which it is, i.e. at
+    * which its position ends, also if that line is above the one that opens the body, as the line of a
+    * postcondition is. A comment with the message of the error ([[ErrorRecord.toSimpleString]]) follows the line,
+    * and then the two comments of the state in which the error was reported, after those of the states that are
+    * logged at the line:
+    * {{{
+    *   // ERROR: Assert might fail. Assertion x > 0 might not hold. (file.gobra@4.9--4.14)
+    *   // permissions held: acc(&c.value)
+    *   // path conditions added: c.value == x
+    * }}}
+    * The state of an error is shown by itself, without the condition of its path. What it adds are the path
+    * conditions since the logged state before it on its path, which are not shown again for a state after it.
     *
     * A chunk of a field is shown as the permission to the location that it is for, written as in the source with a
     * pointer to the location: `acc(&n.f)` for a field of a struct and, with a front end that reports them
@@ -2557,13 +2986,15 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * e.g. `(&x.f == &y.f) ==> (y.f == x.f)` ([[isSameLocationFact]]). The heap is always shown completely.
     *
     * If the symbolic execution reaches a line on several paths, e.g. after it branched to unfold or fold a
-    * predicate, the states of the paths are guarded by the condition of the branch point at which the paths part:
-    * `condition ? {...} : {...}`, nested for further branch points. The condition is printed in the state of the
-    * first statement on its path. Paths whose comments are the same are shown as one, without a condition. States
-    * of statements that are executed one after the other on the same path, but not consecutively, are separated
-    * by `, then`.
+    * predicate, each of the two comments guards what it shows for the paths by the condition of the branch point at
+    * which the paths part: `condition ? (list(n.next) && acc(&n.val)) : acc(&n.val)`, nested for further branch
+    * points. The condition is printed in the first logged state on its path. Paths for which a comment
+    * shows the same are shown as one in that comment, without a condition: e.g. the heap is shown once if the paths
+    * only differ in the path conditions that they added. What a comment shows for states that are logged one
+    * after the other on the same path, but not consecutively, is separated by `, then`, unless it is the same for
+    * all of them.
     *
-    * After that, the statements of [[auxiliaryAssigns]] are added in a further comment to the lines that they are
+    * After that, the statements of [[auxiliaryAssigns]] are added in a comment at the end of the lines that they are
     * recorded for: they define the names that the states use for values that no variable or field holds any more.
     * A function that reads the heap has such a name for its value in an earlier heap, `name = f(arguments)` at the
     * line after which the heap first held what the function read ([[earlierHeap]]): in a state, `f(arguments)`
@@ -2573,27 +3004,62 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     * line after which the heap first held the instance with that content ([[recordUnfolding]]).
     * The definition of a name is left out if no state that is shown uses the name, and no definition that is added.
     *
-    * No line is added or removed, so the result can be annotated again with the log of another member.
+    * The comments of the states add lines, so the result cannot be annotated with the log of another member, which
+    * refers to the lines of `source`: [[SymbExLogger.annotateSource]] adds the comments of several logs at once.
     */
-  def annotateSource(source: String): String = {
-    pathEnd.holders = snaps // the symbolic execution is over: so is the stretch of the path that was executed last
-    val nodes = annotationNodes(logRecords, InsertionOrderedSet.empty)
-    val annotatedLines = visits(nodes).map(_.line).toVector.distinct.sorted
-    val states = annotatedLines.map(line => line -> renderSequence(atLine(nodes, line)).text).toMap
-    val lines = source.split("\n", -1)
-    // Printing the states has recorded the definitions of the names that they use for earlier values.
-    val definitions = auxiliaryAssignsFor(lines.indices.flatMap(index => states.get(index + 1)))
+  def annotateSource(source: String): String = SymbExLogger.annotateSource(source, Seq(this))
 
-    lines.zipWithIndex.map { case (text, index) =>
-      val comments = states.get(index + 1).toSeq ++ definitions.get(index + 1)
-      if (comments.isEmpty) text
-      else {
-        val (code, carriageReturn) = if (text.endsWith("\r")) (text.dropRight(1), "\r") else (text, "")
-        // A comment must neither continue on a further line nor end a block comment that its line is a part of.
-        val onOneLine = comments.map(_.replaceAll("\\s*[\\r\\n]+\\s*", " ").replace("*/", "* /"))
-        code + onOneLine.map(" // " + _).mkString + carriageReturn
-      }
-    }.mkString("\n")
+  /** The comments that [[annotateSource]] adds to a source with `lineCount` lines, by the numbers of the lines. */
+  private[logger] def sourceComments(lineCount: Int): immutable.Map[Int, LineComments] = {
+    pathEnd.holders = snaps // the symbolic execution is over: so is the stretch of the path that was executed last
+    val nodes = annotationNodes(logRecords, InsertionOrderedSet.empty, bodyStartLine, reportedErrors(logRecords))
+    val annotatedLines = visits(nodes).map(_.line).toVector.distinct.sorted
+    val states = annotatedLines.map { line =>
+      val reached = atLine(nodes, line)
+      // each error with its own state, after the states of the line
+      val errors = for (visit <- visits(nodes) if visit.line == line; error <- visit.error.toSeq;
+                        comment <- (errorLabel + error.toSimpleString.trim) +: stateComments(Seq(visit))) yield comment
+      line -> (Option.when(reached.nonEmpty)(reached).toSeq.flatMap(stateComments) ++ errors)
+    }.filter { case (line, _) => 1 <= line && line <= lineCount }.toMap
+    // Printing the states has recorded the definitions of the names that they use for earlier values.
+    val definitions = auxiliaryAssignsFor(states.values.flatten.filterNot(_.startsWith(errorLabel)))
+    (states.keySet ++ definitions.keySet).map { line =>
+      line -> LineComments(states.getOrElse(line, Seq.empty), definitions.get(line))
+    }.toMap
+  }
+
+  private val errorLabel = "ERROR: "
+
+  /** The two comments that show the logged states `reached`: the heap, and the added path conditions. */
+  private def stateComments(reached: Seq[Node]): Seq[String] = Seq(
+    "permissions held: " + renderSequence(reached, heldPermissions).text,
+    "path conditions added: " + renderSequence(reached, addedPathConditions).text)
+
+  /** The error of the verification that the error of `record` is, if the verification reports it: the one that the
+    * front end finds among the errors of the verification ([[SymbExLogger.reportedError]]). Without a front end, it
+    * is the logged error itself, unless an attempt logged it that Silicon repeats: Silicon first tries an action
+    * that can fail for a heap that is not consolidated, and tries it again in the consolidated state if it failed. */
+  private def reported(record: ErrorRecord): Option[VerificationError] =
+    if (record.state == null) None
+    else SymbExLogger.reportedError match {
+      case Some(find) => find(record.error)
+      case None => Option.when(record.state.isLastRetry)(record.error)
+    }
+
+  /** The logged errors among `records` and in the branches of their branch points that are shown, each with the
+    * error of the verification that it is ([[reported]]). Several of them can be the same error of the verification:
+    * Silicon logs an error again when it repeats the action that failed, and the action fails again. The last of
+    * them is shown, the one in whose state the action failed for the verification. */
+  private def reportedErrors(records: Seq[SymbolicRecord]): immutable.Map[ErrorRecord, VerificationError] = {
+    def logged(records: Seq[SymbolicRecord]): Seq[ErrorRecord] = records.flatMap {
+      case error: ErrorRecord => Seq(error)
+      case branching: BranchingRecord => branching.getBranches.flatMap(logged)
+      case _ => Seq.empty
+    }
+    logged(records).flatMap(record => reported(record).map(record -> _))
+      .foldLeft(Vector.empty[(ErrorRecord, VerificationError)]) { case (last, error) =>
+        last.filterNot(_._2 eq error._2) :+ error
+      }.toMap
   }
 
   /** The statements of [[auxiliaryAssigns]] to add to their lines, joined for each line. A statement that defines a
@@ -2618,49 +3084,75 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     }.toMap
   }
 
-  /** The logged statements among `records` and in the branches of their branch points. `previousPCs` are the path
-    * conditions of the logged statement before `records` (none before the first one). */
-  private def annotationNodes(records: Seq[SymbolicRecord], previousPCs: InsertionOrderedSet[Term]): Vector[Node] = {
+  /** The logged states among `records` and in the branches of their branch points: the state in which the body of
+    * the member starts, at the line `opening` that opens the body, the states after the logged statements, and the
+    * states in which errors were reported (`errors`, [[reportedErrors]]), at the lines at which the errors are.
+    * `previousPCs` are the path conditions of the logged state before `records` (none before the first one). */
+  private def annotationNodes(records: Seq[SymbolicRecord], previousPCs: InsertionOrderedSet[Term],
+                              opening: Option[Int],
+                              errors: immutable.Map[ErrorRecord, VerificationError]): Vector[Node] = {
     var previous = previousPCs
     var nodes = Vector.empty[Node]
+    def visit(at: Option[Int], record: DataRecord, state: State): Unit = at.foreach { line =>
+      val reached = Visit(line, record, state, previous)
+      nodes = nodes.lastOption match {
+        // Consecutive states of a line are shown as one: the path conditions that the earlier ones added are shown
+        // with the last one. The state of an error is always shown, with the error.
+        case Some(earlier@Visit(`line`, _, _, pcsBefore)) if earlier.error.isEmpty && reached.error.isEmpty =>
+          nodes.init :+ reached.copy(previousPCs = pcsBefore)
+        case _ => nodes :+ reached
+      }
+      previous = pathConditions(record)
+    }
     records.foreach {
+      case begin: BeginRecord if begin.state != null => visit(opening, begin, begin.state)
       case record: AfterExecuteRecord if SymbExLogger.isRecordLogged.forall(_(record)) =>
-        lastLine(record.value).foreach { line =>
-          nodes = nodes.lastOption match {
-            // Consecutive statements of a line are shown as one: the path conditions that the earlier ones added
-            // are shown with the state after the last one.
-            case Some(Visit(`line`, _, pcsBefore)) => nodes.init :+ Visit(line, record, pcsBefore)
-            case _ => nodes :+ Visit(line, record, previous)
-          }
-          previous = pathConditions(record)
-        }
+        // a statement that ends above the line that opens the body is shown at that line
+        visit(lastLine(record.value).map(line => opening.fold(line)(_ max line)), record, record.state)
+      case error: ErrorRecord =>
+        errors.get(error).foreach(found => visit(lineOf(found.pos, atEnd = true), error, error.state))
       case branching: BranchingRecord =>
-        // Every branch continues after the logged statement before the branch point. So do the records after the
+        // Every branch continues after the logged state before the branch point. So do the records after the
         // branch point: if there are any, the branches were joined, and none of them is their predecessor.
-        val branches = branching.getBranches.map(annotationNodes(_, previous))
+        val branches = branching.getBranches.map(annotationNodes(_, previous, opening, errors))
         if (branches.exists(_.nonEmpty)) nodes :+= Fork(branching.condition, branches)
       case _ =>
     }
     nodes
   }
 
-  private def pathConditions(record: AfterExecuteRecord): InsertionOrderedSet[Term] =
+  private def pathConditions(record: DataRecord): InsertionOrderedSet[Term] =
     Option(record.pcs).getOrElse(InsertionOrderedSet.empty)
 
   /** The line at which `node` ends, if it is a line of the file that declares this logger's member: the state
     * after a statement that spans several lines is shown at its last line. */
-  private def lastLine(node: ast.Node): Option[Int] = {
+  private def lastLine(node: ast.Node): Option[Int] = node match {
+    case positioned: ast.Positioned => lineOf(positioned.pos, atEnd = true)
+    case _ => None
+  }
+
+  /** The statement that starts where the source opens the body of this logger's member, if the member is a method:
+    * the one that a front end names ([[SymbExLogger.bodyStart]]), and without a front end the body of the Viper
+    * method. */
+  private def bodyStartNode: Option[ast.Stmt] = member match {
+    case method: ast.Method => SymbExLogger.bodyStart.fold[Option[ast.Stmt]](method.body)(_(method))
+    case _ => None
+  }
+
+  /** The line at which the source opens the body of this logger's member ([[bodyStartNode]]), if it is a line of
+    * the file that declares the member. */
+  private def bodyStartLine: Option[Int] = bodyStartNode.flatMap(node => lineOf(node.pos, atEnd = false))
+
+  /** The line at which `position` ends (`atEnd`) or starts, if it is a line of the file that declares this
+    * logger's member. */
+  private def lineOf(position: ast.Position, atEnd: Boolean): Option[Int] = {
     val memberFile = Option(member).map(_.pos).collect { case position: ast.AbstractSourcePosition => position.file }
-    val position = node match {
-      case positioned: ast.Positioned => positioned.pos
-      case _ => ast.NoPosition
-    }
     position match {
       case source: ast.AbstractSourcePosition =>
         val end = source.end.getOrElse(source.start)
         // An end position is exclusive: at the start of a line, the node has ended on the line before.
-        val line = if (end.column <= 1 && end.line > source.start.line) end.line - 1 else end.line
-        Option.when(memberFile.forall(_ == source.file))(line)
+        val lastLine = if (end.column <= 1 && end.line > source.start.line) end.line - 1 else end.line
+        Option.when(memberFile.forall(_ == source.file))(if (atEnd) lastLine else source.start.line)
       case other: ast.HasLineColumn => Some(other.line)
       case _ => None
     }
@@ -2671,21 +3163,25 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     case Fork(_, branches) => branches.iterator.flatMap(visits)
   }
 
-  /** The statements among `nodes` that end at `line`, with the branch points that lead to them. */
+  /** The logged states among `nodes` that are shown at `line`, with the branch points that lead to them: all but
+    * the states of errors, which are shown with their errors. */
   private def atLine(nodes: Seq[Node], line: Int): Vector[Node] = nodes.iterator.flatMap {
-    case visit: Visit => Option.when(visit.line == line)(visit)
+    case visit: Visit => Option.when(visit.line == line && visit.error.isEmpty)(visit)
     case Fork(condition, branches) =>
       val branchesAtLine = branches.map(atLine(_, line))
       Option.when(branchesAtLine.exists(_.nonEmpty))(Fork(condition, branchesAtLine))
   }.toVector
 
-  private def renderSequence(nodes: Seq[Node]): Rendering = nodes.map(renderNode) match {
-    case Seq(only) => only
-    case several => Rendering(several.map(_.embedded).mkString(", then "), isAtomic = false)
-  }
+  /** What a comment shows for `nodes`: `state` is what it shows of a logged state. */
+  private def renderSequence(nodes: Seq[Node], state: Visit => Rendering): Rendering =
+    nodes.map(renderNode(_, state)) match {
+      case Seq(only) => only
+      case several if several.distinct.size == 1 => several.head
+      case several => Rendering(several.map(_.embedded).mkString(", then "), isAtomic = false)
+    }
 
-  private def renderNode(node: Node): Rendering = node match {
-    case visit: Visit => Rendering(formatVisit(visit), isAtomic = true)
+  private def renderNode(node: Node, state: Visit => Rendering): Rendering = node match {
+    case visit: Visit => state(visit)
     case Fork(condition, branches) =>
       // The branches with statements at the line, each with the condition under which it is taken, if known.
       val conditionalBranches = condition match {
@@ -2694,10 +3190,10 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
         case _ => branches.map(edgeCondition)
       }
       val alternatives = conditionalBranches.collect {
-        case (branchCondition, branch) if branch.nonEmpty => (branchCondition, branch, renderSequence(branch))
+        case (branchCondition, branch) if branch.nonEmpty => (branchCondition, branch, renderSequence(branch, state))
       }
       if (alternatives.map(_._3.text).distinct.size == 1) {
-        // a single path, or paths with the same state: no condition is needed to tell them apart
+        // a single path, or paths for which the comment shows the same: no condition is needed to tell them apart
         alternatives.head._3
       } else {
         // The last alternative is the one that is left when the conditions of the others do not hold.
@@ -2717,13 +3213,13 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     case _ => (None, branch)
   }
 
-  /** `condition` in the state of the first statement of `branch`, the branch that is taken if it holds. */
+  /** `condition` in the first logged state of `branch`, the branch that is taken if it holds. */
   private def formatCondition(condition: Option[Term], branch: Seq[Node]): String = {
     val formatted = for {
       term <- condition
       visit <- visits(branch).nextOption()
     } yield withSnapsOf(visit.record) {
-      Try(formatTerm(term, visit.record.state, pathConditions(visit.record))).getOrElse("🦁" + term + "🦁")
+      Try(formatTerm(term, visit.state, pathConditions(visit.record))).getOrElse("🦁" + term + "🦁")
     }
     formatted.getOrElse("🦁?🦁") // HIC SUNT LEONES
   }
@@ -2742,19 +3238,19 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
     }
   }
 
-  private def formatVisit(visit: Visit): String = {
-    val state = visit.record.state
-    val pcs = pathConditions(visit.record)
+  /** A part of the state of `visit`: the conjunction of what `format` prints of it. */
+  private def renderState(visit: Visit)(format: (State, InsertionOrderedSet[Term]) => Seq[String]): Rendering =
     // A chunk or path condition that cannot be printed must not cost the comments of all other lines.
-    def list(elements: => Seq[String]): String = Try(elements) match {
-      case Success(strings) => strings.mkString("[", ", ", "]")
-      case Failure(exception) => s"<not printable: $exception>"
+    withSnapsOf(visit.record)(Try(format(visit.state, pathConditions(visit.record)))) match {
+      case Success(conjuncts) => conjunction(conjuncts)
+      case Failure(exception) => Rendering(s"<not printable: $exception>", isAtomic = true)
     }
-    withSnapsOf(visit.record) {
-      "{heap: " + list(formatChunks(state.h.values.toSeq, state, pcs)) +
-        ", pcs_added: " + list(readable(formatPCs(visit.previousPCs, pcs, state))) + "}"
-    }
-  }
+
+  private def heldPermissions(visit: Visit): Rendering =
+    renderState(visit)((state, pcs) => formatChunks(state.h.values.toSeq, state, pcs))
+
+  private def addedPathConditions(visit: Visit): Rendering =
+    renderState(visit)((state, pcs) => readable(formatPCs(visit.previousPCs, pcs, state)))
 
   /** Text that the formatters print for what they have no source code for: the markers that [[formatTerm]] puts
     * around terms that it cannot print, the encoded names of the Viper program and of Silicon's symbols (as in
@@ -2808,16 +3304,7 @@ abstract class MemberSymbExLogger(log: SymbExLogger[_],
   private def comparesWithItself(pathCondition: String): Boolean =
     pathCondition.length > 2 && pathCondition.head == '(' && pathCondition.last == ')' && {
       val equality = pathCondition.substring(1, pathCondition.length - 1)
-      // the positions of ` == ` outside of all brackets
-      var depth = 0
-      val operators = equality.indices.filter { index =>
-        equality(index) match {
-          case '(' | '[' | '{' => depth += 1; false
-          case ')' | ']' | '}' => depth -= 1; false
-          case _ => depth == 0 && equality.startsWith(" == ", index)
-        }
-      }
-      operators match {
+      outsideBrackets(equality, " == ") match {
         case Seq(index) => equality.substring(0, index) == equality.substring(index + " == ".length)
         case _ => false
       }

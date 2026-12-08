@@ -330,7 +330,7 @@ object executor extends ExecutionRules {
                         if (v2.decider.checkSmoke())
                           Success()
                         else {
-                          v2.symbExLog.populateSnaps(s3, inv)
+                          v2.symbExLog.populateSnaps(s3, inv, v2.decider.pcs.assumptions)
                           val sepIdentifier = v2.symbExLog.openScope(new LoopInRecord(inv, s3, v2.decider.pcs))
                           v2.symbExLog.closeScope(sepIdentifier)
                           execs(s3, stmts, v2)((s4, v3) => {
@@ -358,7 +358,8 @@ object executor extends ExecutionRules {
              * attempting to re-establish the invariant.
              */
             v.decider.prover.comment("Loop head block: Re-establish invariant")
-            val sepIdentifier = v.symbExLog.openScope(new LoopOutRecord(invs.head, sLocal, v.decider.pcs))
+            val i = if (invs.nonEmpty) { invs.head } else { TrueLit()() }
+            val sepIdentifier = v.symbExLog.openScope(new LoopOutRecord(i, sLocal, v.decider.pcs))
             consumes(sLocal, invs, false, e => LoopInvariantNotPreserved(e), v)((s1, _, v1) => {
               v1.symbExLog.closeScope(sepIdentifier)
               val sepIdentifierEnd = v1.symbExLog.openScope(new EndRecord(s1, v1.decider.pcs))
@@ -397,7 +398,7 @@ object executor extends ExecutionRules {
     val sepIdentifier = v.symbExLog.openScope(new ExecuteRecord(stmt, s, v.decider.pcs))
     exec2(s, stmt, v)((s1, v1) => {
       v1.symbExLog.closeScope(sepIdentifier)
-      v1.symbExLog.populateSnaps(s1, stmt)
+      v1.symbExLog.populateSnaps(s1, stmt, v1.decider.pcs.assumptions)
       val sepIdentifierAfter = v1.symbExLog.openScope(new AfterExecuteRecord(stmt, s1, v1.decider.pcs))
       v1.symbExLog.closeScope(sepIdentifierAfter)
       Q(s1, v1)})

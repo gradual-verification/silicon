@@ -12,30 +12,37 @@ import org.scalatest.funsuite.AnyFunSuite
 import viper.silicon.{Config, Map}
 import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.logger.{LogConfig, MemberSymbExLog, SymbExLog, SymbExLogger}
-import viper.silicon.logger.records.data.{AfterExecuteRecord, CommentRecord, DataRecord, EndRecord, ExecuteRecord}
+import viper.silicon.logger.records.data.{AfterExecuteRecord, BeginRecord, CommentRecord, DataRecord, EndRecord, ErrorRecord, ExecuteRecord}
 import viper.silicon.resources.{FieldID, PredicateID}
 import viper.silicon.state.{BasicChunk, BasicChunkIdentifier, Heap, Identifier, State, Store}
-import viper.silicon.state.terms.{And, App, BuiltinEquals, DomainFun, FractionPermLiteral, FullPerm, Greater, Implies, IntLiteral, Ite, Less, Macro, NoPerm, Not, Null, PermIntDiv, PermLess, PermMin, PermMinus, PermPlus, Plus, Term, Var, sorts}
+import viper.silicon.state.terms.{And, App, BuiltinEquals, DomainFun, Forall, FractionPermLiteral, FullPerm, Greater, Implies, IntLiteral, Ite, Less, Macro, NoPerm, Not, Null, Or, PermIntDiv, PermLess, PermMin, PermMinus, PermPlus, Plus, Term, Var, sorts}
 import viper.silicon.verifier.Verifier
 import viper.silver.ast
 import viper.silver.utility.Common.Rational
+import viper.silver.verifier.{Counterexample, FailureContext, errors, reasons}
 
 class SourceAnnotationTests extends AnyFunSuite {
   override protected def withFixture(test: NoArgTest): Outcome = SymbExLogger.synchronized {
     val previousConfig = Verifier.config
     val previousFinder = SymbExLogger.sourceNameFinder
     val previousFilter = SymbExLogger.isRecordLogged
+    val previousErrors = SymbExLogger.reportedError
     val previousTarget = SymbExLogger.isPointerTarget
+    val previousBodyStart = SymbExLogger.bodyStart
     val previousLoggers = SymbExLogger.loggers.keySet.toSet
     Verifier.config = new Config(Seq())
     SymbExLogger.sourceNameFinder = None
     SymbExLogger.isRecordLogged = None
+    SymbExLogger.reportedError = None
     SymbExLogger.isPointerTarget = None
+    SymbExLogger.bodyStart = None
     try super.withFixture(test)
     finally {
       SymbExLogger.sourceNameFinder = previousFinder
       SymbExLogger.isRecordLogged = previousFilter
+      SymbExLogger.reportedError = previousErrors
       SymbExLogger.isPointerTarget = previousTarget
+      SymbExLogger.bodyStart = previousBodyStart
       SymbExLogger.loggers.keys.filterNot(previousLoggers.contains).toList.foreach { logger =>
         SymbExLogger.loggers.remove(logger)
       }
@@ -85,14 +92,23 @@ class SourceAnnotationTests extends AnyFunSuite {
       override val pcs: InsertionOrderedSet[Term] = InsertionOrderedSet(pathConditions)
     }
 
-  private class Fixture(lastLine: Int = 4, memberFile: Path = file) {
+  /** The log of a member that ends at `lastLine`. If `body` is given, the member has a body with that position. */
+  private class Fixture(lastLine: Int = 4, memberFile: Path = file, body: Option[ast.Position] = None) {
     private val config = LogConfig.default()
-    private val member = ast.Method("test", Nil, Nil, Nil, Nil, None)(pos = position(1, 1, lastLine, 2, memberFile))
+    private val member = ast.Method("test", Nil, Nil, Nil, Nil, body.map(ast.Seqn(Nil, Nil)(_)))(
+      pos = position(1, 1, lastLine, 2, memberFile))
     // Records carry their own path conditions: the member's path-condition stack is not inspected.
     val logger = new MemberSymbExLog(SymbExLog(config), config, member, null)
     logger.openMemberScope()
 
     def log(record: DataRecord): Unit = logger.closeScope(logger.openScope(record))
+
+    /** Logs the state in which the body of the member starts, as the verification of a method does once it has
+      * produced the precondition. */
+    def began(state: State, pathConditions: Term*): Unit =
+      log(new BeginRecord(member, state, null) {
+        override val pcs: InsertionOrderedSet[Term] = InsertionOrderedSet(pathConditions)
+      })
 
     /** Logs the state after `statement` as the executor does: the logger first records which chunks of the state
       * hold which values. */
@@ -113,27 +129,68 @@ class SourceAnnotationTests extends AnyFunSuite {
       logger.endBranchPoint(id)
     }
 
-    def annotated(source: String): Seq[String] = {
+    def annotatedText(source: String): String = {
       logger.closeMemberScope()
-      logger.annotateSource(source).split("\n", -1).toSeq
+      logger.annotateSource(source)
     }
+
+    /** The lines of `source` as they are annotated: each one with the comments that were added on lines after it. */
+    def annotated(source: String): Seq[String] =
+      annotatedText(source).split("\n(?![ \t]*// (?:permissions held|path conditions added|ERROR): )", -1).toSeq
   }
 
   private val source = "func test() {\n\tx = 1\n\tx = 2\n}"
 
-  test("each line at which a logged statement ends gets the heap and the added path conditions") {
+  /** `line` with the two comments that show the state of the line: they follow it on lines of their own, indented
+    * like it, or `inBlock` if the line opens a block whose lines are indented like that. */
+  private def commented(line: String, held: String, added: String, inBlock: Option[String] = None): String = {
+    val indentation = inBlock.getOrElse(line.takeWhile(_.isWhitespace))
+    s"$line\n$indentation// permissions held: $held\n$indentation// path conditions added: $added"
+  }
+
+  test("each line at which a logged statement ends is followed by the heap and the added path conditions") {
     val f = new Fixture
     val nonNull = Not(BuiltinEquals(yValue, Null))
     f.log(after(assignment(2), state(1, predicate("P")), nonNull, BuiltinEquals(xValue(1), IntLiteral(1))))
     f.log(after(assignment(3), state(2, predicate("P"), predicate("Q")),
       nonNull, BuiltinEquals(xValue(1), IntLiteral(1)), BuiltinEquals(xValue(2), IntLiteral(2))))
 
+    assert(f.annotatedText(source) ==
+      """func test() {
+        |	x = 1
+        |	// permissions held: P(y)
+        |	// path conditions added: y != null && x == 1
+        |	x = 2
+        |	// permissions held: P(y) && Q(y)
+        |	// path conditions added: x == 2
+        |}""".stripMargin)
+    // the first logged statement shows all path conditions
     assert(f.annotated(source) == Seq(
       "func test() {",
-      // the first logged statement shows all path conditions
-      "\tx = 1 // {heap: [P(y)], pcs_added: [(y != null), (x == 1)]}",
-      "\tx = 2 // {heap: [P(y), Q(y)], pcs_added: [(x == 2)]}",
+      commented("\tx = 1", "P(y)", "y != null && x == 1"),
+      commented("\tx = 2", "P(y) && Q(y)", "x == 2"),
       "}"))
+  }
+
+  test("a conjunct only keeps its parentheses where it needs them as an operand of &&") {
+    val f = new Fixture
+    val (small, positive) = (Less(xValue(1), IntLiteral(5)), Greater(xValue(1), IntLiteral(0)))
+    val bound = Var(Identifier("k"), sorts.Int, false)
+    val operations = Seq(
+      // operations that bind weaker than &&, and a quantifier, whose body would take the conjuncts after it
+      Or(small, yIsNull), Implies(small, positive), Ite(yIsNull, small, positive),
+      Forall(bound, Less(bound, xValue(1)), Seq()),
+      // operations that bind stronger, and a conjunction
+      Not(yIsNull), BuiltinEquals(Plus(xValue(1), IntLiteral(1)), IntLiteral(2)), And(small, positive))
+    f.log(after(assignment(2), state(1, predicate("P"), predicate("Q")), operations: _*))
+    // a single conjunct has no parentheses
+    f.log(after(assignment(3), state(1), operations :+ Implies(positive, small): _*))
+
+    assert(f.annotated(source).slice(1, 3) == Seq(
+      commented("\tx = 1", "P(y) && Q(y)",
+        "((x < 5) || (y == null)) && ((x < 5) ==> (x > 0)) && ((y == null) ? (x < 5) : (x > 0)) && " +
+          "(forall k int :: ((k < x))) && y != null && (x + 1) == 2 && (x < 5) && (x > 0)"),
+      commented("\tx = 2", "true", "(x > 0) ==> (x < 5)")))
   }
 
   test("only after-execute records are logged") {
@@ -146,7 +203,7 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(new EndRecord(first, null))
 
     assert(f.annotated(source) == Seq(
-      "func test() {", "\tx = 1 // {heap: [P(y)], pcs_added: [(x == 1)]}", "\tx = 2", "}"))
+      "func test() {", commented("\tx = 1", "P(y)", "x == 1"), "\tx = 2", "}"))
   }
 
   test("a record that the front end rejects is not logged, and its path conditions count as added later") {
@@ -157,7 +214,7 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(assignment(3), state(1), BuiltinEquals(xValue(1), IntLiteral(1)), Less(xValue(1), IntLiteral(5))))
 
     assert(f.annotated(source) == Seq(
-      "func test() {", "\tx = 1", "\tx = 2 // {heap: [], pcs_added: [(x == 1), (x < 5)]}", "}"))
+      "func test() {", "\tx = 1", commented("\tx = 2", "true", "x == 1 && x < 5"), "}"))
   }
 
   test("a statement that spans several lines is annotated at its last line") {
@@ -167,7 +224,146 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(ast.Label("returnLabel", Nil)(pos = position(1, 1, 5, 1)), state(1, predicate("Q"))))
 
     assert(f.annotated(source) == Seq(
-      "func test() {", "\tx = 1", "\tx = 2 // {heap: [P(y)], pcs_added: [(x == 1)]}", "} // {heap: [Q(y)], pcs_added: []}"))
+      "func test() {", "\tx = 1", commented("\tx = 2", "P(y)", "x == 1"), commented("}", "Q(y)", "true")))
+  }
+
+  test("the state in which the body starts follows the line that opens the body") {
+    val f = new Fixture(body = Some(position(1, 13, 4, 2)))
+    val nonNull = Not(BuiltinEquals(yValue, Null))
+    f.began(state(0, predicate("P")), nonNull)
+    f.log(after(assignment(2), state(1, predicate("P")), nonNull, BuiltinEquals(xValue(1), IntLiteral(1))))
+    f.log(after(assignment(3), state(2), nonNull, BuiltinEquals(xValue(1), IntLiteral(1))))
+
+    // It is the first logged state: it shows the path conditions of the precondition, and the state after the
+    // first statement only those that the statement added. The comments are in the body, and indented like it.
+    assert(f.annotatedText(source) ==
+      """func test() {
+        |	// permissions held: P(y)
+        |	// path conditions added: y != null
+        |	x = 1
+        |	// permissions held: P(y)
+        |	// path conditions added: x == 1
+        |	x = 2
+        |	// permissions held: true
+        |	// path conditions added: true
+        |}""".stripMargin)
+  }
+
+  test("a member without a body has no state in which its body starts") {
+    val f = new Fixture
+    f.began(state(0, predicate("P")))
+    f.log(after(assignment(2), state(1, predicate("P")), BuiltinEquals(xValue(1), IntLiteral(1))))
+
+    assert(f.annotated(source) == Seq(
+      "func test() {", commented("\tx = 1", "P(y)", "x == 1"), "\tx = 2", "}"))
+  }
+
+  test("a front end tells where the source opens the body of a method") {
+    // as Gobra has it: the member and its body have the position of the declaration, which starts with the
+    // specification
+    val declaration = position(1, 1, 5, 2)
+    val specified = "requires P(y)\nfunc test(\n) {\n\tx = 1\n}"
+    def annotated: Seq[String] = {
+      val f = new Fixture(lastLine = 5, body = Some(declaration))
+      f.began(state(0, predicate("P")), Not(BuiltinEquals(yValue, Null)))
+      f.log(after(assignment(4), state(1), Not(BuiltinEquals(yValue, Null)), BuiltinEquals(xValue(1), IntLiteral(1))))
+      f.annotated(specified)
+    }
+
+    // without a front end, the body is opened where the body of the Viper method starts
+    assert(annotated == Seq(
+      commented("requires P(y)", "P(y)", "y != null"), "func test(", ") {", commented("\tx = 1", "true", "x == 1"), "}"))
+
+    // the line of the opening brace
+    SymbExLogger.bodyStart = Some(method => Option.when(method.name == "test")(ast.Seqn(Nil, Nil)(position(3, 3, 5, 2))))
+    assert(annotated == Seq(
+      "requires P(y)", "func test(", commented(") {", "P(y)", "y != null", inBlock = Some("\t")),
+      commented("\tx = 1", "true", "x == 1"), "}"))
+
+    // a body that the source does not have: the state in which it starts is not logged, and the first logged
+    // state shows its path conditions
+    SymbExLogger.bodyStart = Some(_ => None)
+    assert(annotated == Seq(
+      "requires P(y)", "func test(", ") {", commented("\tx = 1", "true", "y != null && x == 1"), "}"))
+
+    // a body in another file
+    SymbExLogger.bodyStart = Some(_ => Some(ast.Seqn(Nil, Nil)(position(3, 3, 5, 2, Paths.get("other.gobra")))))
+    assert(annotated(2) == ") {")
+  }
+
+  test("the state in which the body starts and the state after a statement of the same line are shown as one") {
+    val f = new Fixture(lastLine = 1, body = Some(position(1, 13, 1, 22)))
+    val nonNull = Not(BuiltinEquals(yValue, Null))
+    f.began(state(0, predicate("P")), nonNull)
+    f.log(after(assignment(1, column = 15), state(1, predicate("Q")), nonNull, BuiltinEquals(xValue(1), IntLiteral(1))))
+
+    assert(f.annotated("func test() { x = 1 }") == Seq(commented("func test() { x = 1 }", "Q(y)", "y != null && x == 1")))
+  }
+
+  test("the values of the state in which the body starts are named at the line that opens the body") {
+    val f = new Fixture(body = Some(position(1, 13, 4, 2)))
+    f.began(state(0, predicate("P")))
+    f.executed(assignment(2), state(1, predicate("P")), BuiltinEquals(xValue(1), Plus(xValue(0), IntLiteral(1))))
+
+    // What x has when the body starts is recorded for the statement that opens the body, as the values of the states
+    // after statements are for these statements: once x is assigned, that value has a name, which the line defines.
+    assert(f.annotated(source) == Seq(
+      commented("func test() { // x_1_13 = x", "P(y)", "true", inBlock = Some("\t")),
+      commented("\tx = 1", "P(y)", "x == (x_1_13 + 1)"),
+      "\tx = 2",
+      "}"))
+  }
+
+  test("a statement that ends above the line that opens the body is shown at that line") {
+    // as the copy of a receiver in a signature of two lines: it has the position of the receiver
+    val f = new Fixture(body = Some(position(2, 3, 4, 2)))
+    val nonNull = Not(BuiltinEquals(yValue, Null))
+    val copied = BuiltinEquals(xValue(1), IntLiteral(1))
+    f.began(state(0, predicate("P")), nonNull)
+    f.log(after(assignment(1, column = 7), state(1, predicate("Q")), nonNull, copied))
+    f.log(after(assignment(3), state(2, predicate("Q")), nonNull, copied, BuiltinEquals(xValue(2), IntLiteral(2))))
+
+    // No state is shown in the signature. The line that opens the body shows one state, the one after the copy.
+    assert(f.annotated("func (x) test(\n) {\n\tx = 2\n}") == Seq(
+      "func (x) test(",
+      commented(") {", "Q(y)", "y != null && x == 1", inBlock = Some("\t")),
+      commented("\tx = 2", "Q(y)", "x == 2"),
+      "}"))
+  }
+
+  test("the state in which the body starts is guarded like the others if the precondition makes the execution branch") {
+    val f = new Fixture(body = Some(position(1, 13, 4, 2)))
+    val isNull = BuiltinEquals(yValue, Null)
+    val assigned = BuiltinEquals(xValue(1), IntLiteral(1))
+    f.branch(Some(isNull))(
+      () => {
+        f.began(state(0), isNull)
+        f.log(after(assignment(2), state(1), isNull, assigned))
+      },
+      () => {
+        f.began(state(0, predicate("P")), Not(isNull))
+        f.log(after(assignment(2), state(1, predicate("P")), Not(isNull), assigned))
+      })
+
+    assert(f.annotated(source) == Seq(
+      commented("func test() {", "(y == null) ? true : P(y)", "(y == null) ? (y == null) : (y != null)",
+        inBlock = Some("\t")),
+      commented("\tx = 1", "(y == null) ? true : P(y)", "x == 1"),
+      "\tx = 2",
+      "}"))
+  }
+
+  test("the comments of a line that opens a block are indented like the lines of the block") {
+    val f = new Fixture(lastLine = 6)
+    Seq(1, 3, 4, 5).foreach(line => f.log(after(assignment(line), state(line))))
+    def comments(indentation: String): String =
+      s"$indentation// permissions held: true\n$indentation// path conditions added: true\n"
+
+    // The next line with text decides, if it is indented more: a line in between that is empty does not count, and
+    // neither does a line that is indented in another way.
+    assert(f.annotatedText("if b {\n\n    x = 1\n  \tx = 2\n  x = 3\n}") ==
+      "if b {\n" + comments("    ") + "\n    x = 1\n" + comments("    ") + "  \tx = 2\n" + comments("  \t") +
+        "  x = 3\n" + comments("  ") + "}")
   }
 
   test("consecutive logged statements of a line are shown as one, with all path conditions that they added") {
@@ -182,7 +378,7 @@ class SourceAnnotationTests extends AnyFunSuite {
       BuiltinEquals(xValue(2), IntLiteral(2)), BuiltinEquals(xValue(3), Plus(xValue(2), IntLiteral(1)))))
 
     assert(f.annotated(source)(2) ==
-      "\tx = 2 // {heap: [Q(y)], pcs_added: [(x_3_2 == 2), (x == (x_3_2 + 1))]} // x_3_2 = x")
+      commented("\tx = 2 // x_3_2 = x", "Q(y)", "x_3_2 == 2 && x == (x_3_2 + 1)"))
   }
 
   test("the states of the paths that part at a branch point are guarded by its condition") {
@@ -203,13 +399,13 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source) == Seq(
       "func test() {",
-      "\tx = 1 // (x < 5) ? {heap: [P(y)], pcs_added: [(x < 5)]} : {heap: [], pcs_added: [(!(x < 5))]}",
-      "\tx = 2 // (x < 5) ? {heap: [P(y)], pcs_added: []} : " +
-        "((x > 9) ? {heap: [Q(y)], pcs_added: [(x > 9)]} : {heap: [], pcs_added: [(!(x > 9))]})",
+      commented("\tx = 1", "(x < 5) ? P(y) : true", "(x < 5) ? (x < 5) : (!(x < 5))"),
+      commented("\tx = 2", "(x < 5) ? P(y) : ((x > 9) ? Q(y) : true)",
+        "(x < 5) ? true : ((x > 9) ? (x > 9) : (!(x > 9)))"),
       "}"))
   }
 
-  test("paths with the same state are shown once, and a single path without a condition") {
+  test("paths for which a comment shows the same are shown once in it, and a single path without a condition") {
     val f = new Fixture(lastLine = 5)
     val condition = Less(xValue(1), IntLiteral(5))
     val assigned = BuiltinEquals(xValue(1), IntLiteral(2))
@@ -227,9 +423,10 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}") == Seq(
       "func test() {",
-      "\tx = 1 // (x < 5) ? {heap: [P(y)], pcs_added: [(x < 5)]} : {heap: [P(y)], pcs_added: [(!(x < 5))]}",
-      "\tx = 2 // {heap: [P(y)], pcs_added: [(x == 2)]}",
-      "\tx = 3 // {heap: [], pcs_added: []}",
+      // the paths have the same heap, and differ in the path conditions that they added
+      commented("\tx = 1", "P(y)", "(x < 5) ? (x < 5) : (!(x < 5))"),
+      commented("\tx = 2", "P(y)", "x == 2"),
+      commented("\tx = 3", "true", "true"),
       "}"))
   }
 
@@ -246,9 +443,9 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(assignment(4), state(1), before, inBranches))
 
     assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
-      "\tx = 1 // {heap: [], pcs_added: [(x == 1)]}",
-      "\tx = 2 // (x < 5) ? {heap: [P(y)], pcs_added: [(x < 5), (x > 0)]} : {heap: [Q(y)], pcs_added: [(!(x < 5)), (x > 0)]}",
-      "\tx = 3 // {heap: [], pcs_added: [(x > 0)]}"))
+      commented("\tx = 1", "true", "x == 1"),
+      commented("\tx = 2", "(x < 5) ? P(y) : Q(y)", "(x < 5) ? (x < 5 && x > 0) : (!(x < 5) && x > 0)"),
+      commented("\tx = 3", "true", "x > 0")))
   }
 
   test("branches that follow the edges of the control flow graph are guarded by the conditions of the edges") {
@@ -270,14 +467,14 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated("func test() {\n\tx = 1\n\tif x < 5 { x = 2\n\t}\n\tx = 3\n}") == Seq(
       "func test() {",
-      "\tx = 1 // {heap: [], pcs_added: []}",
-      "\tif x < 5 { x = 2 // {heap: [P(y)], pcs_added: [(x < 5)]}",
+      commented("\tx = 1", "true", "true"),
+      commented("\tif x < 5 { x = 2", "P(y)", "x < 5"),
       "\t}",
-      "\tx = 3 // (x < 5) ? {heap: [P(y)], pcs_added: []} : {heap: [], pcs_added: [(!(x < 5))]}",
+      commented("\tx = 3", "(x < 5) ? P(y) : true", "(x < 5) ? true : (!(x < 5))"),
       "}"))
   }
 
-  test("states of a line that are reached one after the other are separated") {
+  test("what a comment shows for states of a line that are reached one after the other is separated") {
     val f = new Fixture
     // the initialization and the update statement of a loop are on the same line
     f.log(after(assignment(2), state(1), BuiltinEquals(xValue(1), IntLiteral(0))))
@@ -286,8 +483,9 @@ class SourceAnnotationTests extends AnyFunSuite {
       BuiltinEquals(xValue(3), IntLiteral(1))))
 
     assert(f.annotated(source).slice(1, 3) == Seq(
-      "\tx = 1 // {heap: [], pcs_added: [(x == 0)]}, then {heap: [], pcs_added: [(x == 1)]}",
-      "\tx = 2 // {heap: [P(y)], pcs_added: []}"))
+      // the heap is the same both times, and is shown once
+      commented("\tx = 1", "true", "(x == 0), then (x == 1)"),
+      commented("\tx = 2", "P(y)", "true")))
   }
 
   private def auxiliaryAssigns(f: Fixture, line: Int): scala.collection.mutable.Set[String] =
@@ -309,8 +507,8 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source) == Seq(
       "func test() {",
-      "\tx = 1 // {heap: [P(y)], pcs_added: [(x == 1)]} // x_2_2 = x",
-      "\tx = 2 // {heap: [P(y)], pcs_added: [(x == (x_2_2 + 1))]}",
+      commented("\tx = 1 // x_2_2 = x", "P(y)", "x == 1"),
+      commented("\tx = 2", "P(y)", "x == (x_2_2 + 1)"),
       "} // assert z > 0; z.f = 1"))
   }
 
@@ -328,8 +526,8 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source) == Seq(
       "func test() {",
-      "\tx = 1 // {heap: [P(x)], pcs_added: []} // x_2_2 = x; Pとx_2_2と_2_2 = P(x_2_2)",
-      "\tx = 2 // {heap: [], pcs_added: [(Pとx_2_2と_2_2 != UNIT)]}",
+      commented("\tx = 1 // x_2_2 = x; Pとx_2_2と_2_2 = P(x_2_2)", "P(x)", "true"),
+      commented("\tx = 2", "true", "Pとx_2_2と_2_2 != UNIT"),
       "}"))
   }
 
@@ -360,8 +558,8 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source) == Seq(
       "func test() {",
-      "\tx = 1 // {heap: [], pcs_added: [(x == (fとと_2_6 + 1))]} // fとと_2_6 = f()",
-      "\tx = 2 // {heap: [], pcs_added: [(0 < gとととb_3_6)]} // _, gとととb_3_6, _ = g()",
+      commented("\tx = 1 // fとと_2_6 = f()", "true", "x == (fとと_2_6 + 1)"),
+      commented("\tx = 2 // _, gとととb_3_6, _ = g()", "true", "0 < gとととb_3_6"),
       "}"))
   }
 
@@ -373,20 +571,27 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(ast.LocalVarAssign(x, ast.IntLit(0)())(), state(1, predicate("Q"))))
 
     assert(f.annotated(source) == Seq(
-      "func test() {", "\tx = 1", "\tx = 2 // {heap: [], pcs_added: [(x == 1)]}", "}"))
+      "func test() {", "\tx = 1", commented("\tx = 2", "true", "x == 1"), "}"))
   }
 
-  test("only comments are added: line ends are kept, and a second log annotates the result of the first") {
+  test("only comments are added: line ends are kept, and the logs of several members refer to the lines of the source") {
     val first = new Fixture
     first.log(after(assignment(2), state(1, predicate("P"))))
     val second = new Fixture
     second.log(after(assignment(2), state(1, predicate("Q"))))
+    second.log(after(assignment(3), state(1)))
     second.log(after(assignment(9), state(1))) // not a line of the source
     val windows = "func test() {\r\n\tx = 1\r\n}\r\n"
+    def held(chunks: String): String = s"// permissions held: $chunks\r\n"
+    val noneAdded = "// path conditions added: true\r\n"
 
-    assert(first.logger.annotateSource(windows) == "func test() {\r\n\tx = 1 // {heap: [P(y)], pcs_added: []}\r\n}\r\n")
-    assert(second.logger.annotateSource(first.logger.annotateSource(windows)) ==
-      "func test() {\r\n\tx = 1 // {heap: [P(y)], pcs_added: []} // {heap: [Q(y)], pcs_added: []}\r\n}\r\n")
+    assert(first.logger.annotateSource(windows) ==
+      "func test() {\r\n\tx = 1\r\n\t" + held("P(y)") + "\t" + noneAdded + "}\r\n")
+    // The comments of the second log follow those of the first one at the line of the assignment, and the lines
+    // that the first one adds there do not move the comments for the last line of the member.
+    assert(SymbExLogger.annotateSource(windows, Seq(first.logger, second.logger)) ==
+      "func test() {\r\n\tx = 1\r\n\t" + held("P(y)") + "\t" + noneAdded + "\t" + held("Q(y)") + "\t" + noneAdded +
+        "}\r\n" + held("true") + noneAdded)
     assert(new Fixture().logger.annotateSource(windows) == windows)
 
     // a comment stays on its line, and does not end a block comment that the line is a part of
@@ -405,9 +610,124 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(assignment(3), state(1, predicate("Q")), BuiltinEquals(xValue(1), IntLiteral(1))))
 
     val lines = f.annotated(source)
-    assert(lines(1).startsWith("\tx = 1 // {heap: <not printable: "))
-    assert(lines(1).endsWith(">, pcs_added: [(x == 1)]}"))
-    assert(lines(2) == "\tx = 2 // {heap: [Q(y)], pcs_added: []}")
+    assert(lines(1).startsWith("\tx = 1\n\t// permissions held: <not printable: "))
+    assert(lines(1).endsWith(">\n\t// path conditions added: x == 1"))
+    assert(lines(2) == commented("\tx = 2", "Q(y)", "true"))
+  }
+
+  /** The record of the error that the assertion `x > 0` at `line` fails in `state`. */
+  private def failed(line: Int, state: State, pathConditions: Term*)(in: Path = file): ErrorRecord = {
+    val assertion = ast.GtCmp(x, ast.IntLit(0)())(pos = position(line, 9, line, 14, in))
+    val error = errors.AssertFailed(ast.Assert(assertion)(), reasons.AssertionFalse(assertion))
+    new ErrorRecord(error, state, null) {
+      override val pcs: InsertionOrderedSet[Term] = InsertionOrderedSet(pathConditions)
+    }
+  }
+
+  private def failure(line: Int): String =
+    s"// ERROR: Assert might fail. Assertion x > 0 might not hold. (example.gobra@$line.9--$line.14)"
+
+  test("an error is logged at the line at which it is, with its message and the state in which it was reported") {
+    val f = new Fixture
+    val assigned = BuiltinEquals(xValue(1), IntLiteral(1))
+    f.log(after(assignment(2), state(1, predicate("P")), assigned))
+    f.log(failed(3, state(1, predicate("P"), predicate("Q")), assigned, Less(xValue(1), IntLiteral(5)))())
+
+    assert(f.annotatedText(source) ==
+      s"""func test() {
+         |	x = 1
+         |	// permissions held: P(y)
+         |	// path conditions added: x == 1
+         |	x = 2
+         |	${failure(3)}
+         |	// permissions held: P(y) && Q(y)
+         |	// path conditions added: x < 5
+         |}""".stripMargin)
+  }
+
+  test("the state of an error is shown with the error, after the states of the line") {
+    val f = new Fixture
+    val (assigned, small, positive) =
+      (BuiltinEquals(xValue(1), IntLiteral(1)), Less(xValue(1), IntLiteral(5)), Greater(xValue(1), IntLiteral(0)))
+    f.log(after(assignment(2), state(1, predicate("P")), assigned))
+    // neither shown as one state with the one after the statement of the line, nor with each other
+    f.log(failed(2, state(1, predicate("Q")), assigned, small)())
+    f.log(failed(2, state(1, predicate("P"), predicate("Q")), assigned, small, positive)())
+    // the path conditions of an error's state are not added again
+    f.log(after(assignment(3), state(1), assigned, small, positive))
+
+    assert(f.annotated(source) == Seq(
+      "func test() {",
+      commented("\tx = 1", "P(y)", "x == 1") + "\n" +
+        commented("\t" + failure(2), "Q(y)", "x < 5") + "\n" +
+        commented("\t" + failure(2), "P(y) && Q(y)", "x > 0"),
+      commented("\tx = 2", "true", "true"),
+      "}"))
+  }
+
+  test("only the errors that the front end finds among the errors of the verification are logged, at their positions") {
+    val f = new Fixture
+    val (assigned, small) = (BuiltinEquals(xValue(1), IntLiteral(1)), Less(xValue(1), IntLiteral(5)))
+    val current = state(1, predicate("P"))
+    // an error that Silicon logs without reporting it, e.g. because it creates it before the check that it is for
+    val unreported = failed(2, current, assigned)()
+    // The front end decides: it also finds the error of an attempt that Silicon does not repeat, because the action
+    // succeeds on another path.
+    val logged = failed(2, current.copy(retryLevel = 1), assigned, small)()
+    // the error of the verification that the logged error is, e.g. after a plugin transformed it: at another position
+    val found = failed(3, current)().error
+    SymbExLogger.reportedError = Some(error => Option.when(error eq logged.error)(found))
+    f.log(unreported)
+    f.log(logged)
+
+    // the message is the one of the logged error
+    assert(f.annotated(source) == Seq(
+      "func test() {", "\tx = 1", commented("\tx = 2\n\t" + failure(2), "P(y)", "x == 1 && x < 5"), "}"))
+  }
+
+  test("an error of the verification that several records logged is shown once, with the state of the last of them") {
+    val f = new Fixture
+    val (assigned, small) = (BuiltinEquals(xValue(1), IntLiteral(1)), Less(xValue(1), IntLiteral(5)))
+    // Silicon repeats the action that failed in the consolidated state, where it fails again: each attempt logs the
+    // error that the verification then reports. Here, the action is a part of an attempt that Silicon does not
+    // repeat.
+    val found = failed(2, state(1))().error
+    SymbExLogger.reportedError = Some(_ => Some(found))
+    f.log(failed(2, state(1, predicate("P")).copy(retryLevel = 2), assigned)())
+    f.log(failed(2, state(1, predicate("P"), predicate("Q")).copy(retryLevel = 1), assigned, small)())
+
+    assert(f.annotated(source) == Seq(
+      "func test() {", commented("\tx = 1\n\t" + failure(2), "P(y) && Q(y)", "x == 1 && x < 5"), "\tx = 2", "}"))
+  }
+
+  test("without a front end, the error of an attempt that Silicon repeats is not logged, nor is an error at a line of another file") {
+    val f = new Fixture
+    val (assigned, small) = (BuiltinEquals(xValue(1), IntLiteral(1)), Less(xValue(1), IntLiteral(5)))
+    val current = state(1, predicate("P"))
+    // The action fails again in the consolidated state, with an equal error.
+    f.log(failed(2, current.copy(retryLevel = 1), assigned)())
+    f.log(failed(2, current, assigned)())
+    f.log(failed(3, current, assigned)(in = Paths.get("other.gobra")))
+    f.log(after(assignment(3), state(1), assigned, small))
+
+    assert(f.annotated(source) == Seq(
+      "func test() {",
+      commented("\tx = 1\n\t" + failure(2), "P(y)", "x == 1"),
+      commented("\tx = 2", "true", "x < 5"),
+      "}"))
+  }
+
+  test("the message of an error is one comment, also if it has several lines") {
+    val f = new Fixture
+    val record = failed(2, state(1))()
+    record.error.failureContexts = Seq(new FailureContext {
+      override def counterExample: Option[Counterexample] = None
+      override def toString: String = "\n\t\tunder branch conditions:\n\t\tx < 5"
+    })
+    f.log(record)
+
+    assert(f.annotated(source)(1) ==
+      commented("\tx = 1\n\t" + failure(2) + " under branch conditions: x < 5", "true", "true"))
   }
 
   test("path conditions that compare a text with itself are left out") {
@@ -425,11 +745,26 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.log(after(assignment(2), withCopy, BuiltinEquals(copyValue, xValue(1)),
       BuiltinEquals(Plus(copyValue, IntLiteral(1)), Plus(xValue(1), IntLiteral(2)))))
 
-    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [], pcs_added: [((x + 1) == (x + 2))]}")
+    assert(f.annotated(source)(1) == commented("\tx = 1", "true", "(x + 1) == (x + 2)"))
   }
 
-  /** A read permission that Silicon has chosen: the formatter marks it as not printable (`🐉$k@4@16🐉`). */
-  private lazy val readPermission = Var(Identifier("$k", "@", "4@16"), sorts.Perm, false)
+  /** An amount that Silicon took from a chunk and whose value it does not know here: the formatter marks it as not
+    * printable (`🦁mce_pTaken@4@16🦁`). */
+  private lazy val readPermission = App(Macro(Identifier("mce_pTaken", "@", "4@16"), Seq(), sorts.Perm), Seq())
+
+  test("a wildcard amount is held as the wildcard, and the path conditions about it are left out") {
+    val f = new Fixture
+    // the amount that Silicon gives a permission written as `acc(P(y), _)`
+    val wildcard = Var(Identifier("$k", "@", "5@16"), sorts.Perm, false)
+    val instance =
+      BasicChunk(PredicateID, BasicChunkIdentifier("P"), Seq(yValue), None, instanceSnapshot, None, wildcard, None)
+    f.log(after(assignment(2), state(1, instance),
+      PermLess(NoPerm, wildcard),                         // Silicon's: the wildcard is positive
+      PermLess(NoPerm, PermPlus(wildcard, wildcard)),
+      BuiltinEquals(xValue(1), IntLiteral(1))))
+
+    assert(f.annotated(source)(1) == commented("\tx = 1", "acc(P(y), _)", "x == 1"))
+  }
 
   test("path conditions that are not printed as source code are left out") {
     val f = new Fixture
@@ -444,7 +779,7 @@ class SourceAnnotationTests extends AnyFunSuite {
       Not(BuiltinEquals(firstField, Null)),  // a field that is selected by its position
       BuiltinEquals(xValue(1), IntLiteral(1))))
 
-    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [P(y)], pcs_added: [(x == 1)]}")
+    assert(f.annotated(source)(1) == commented("\tx = 1", "P(y)", "x == 1"))
   }
 
   test("a path condition with a name that stands for text that is not source code is left out") {
@@ -472,8 +807,8 @@ class SourceAnnotationTests extends AnyFunSuite {
       "func test() {",
       // The heap is shown completely. The definition とpと1と01ととIntintとととと_E_ととと_2_2 = {p@1@01}#Intint$$$$_E_$$$
       // is not appended to this line: no comment uses the name any more.
-      "\tx = 1 // {heap: [acc({p@1@01}#Intint$$$$_E_$$$)], pcs_added: [(x == 1)]}",
-      "\tx = 2 // {heap: [acc({p@1@01}#Intint$$$$_E_$$$)], pcs_added: [(x < 5)]}",
+      commented("\tx = 1", "acc({p@1@01}#Intint$$$$_E_$$$)", "x == 1"),
+      commented("\tx = 2", "acc({p@1@01}#Intint$$$$_E_$$$)", "x < 5"),
       "}"))
   }
 
@@ -498,8 +833,8 @@ class SourceAnnotationTests extends AnyFunSuite {
       // The permission to the target is written with the pointer, and its value as the dereference. The earlier
       // value of the target has a name, which is defined at the line of the statement after which the target first
       // held it.
-      "\tx = 1 // {heap: [acc(y)], pcs_added: [(x == 1)]} // とy_2_2 = *y",
-      "\tx = 2 // {heap: [acc(y)], pcs_added: [(*y == (とy_2_2 + 1)), (x < とy_2_2)]}",
+      commented("\tx = 1 // とy_2_2 = *y", "acc(y)", "x == 1"),
+      commented("\tx = 2", "acc(y)", "*y == (とy_2_2 + 1) && x < とy_2_2"),
       "}"))
   }
 
@@ -518,8 +853,8 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source).slice(1, 3) == Seq(
       // after the first statement, the paths only differ in the condition, which is left out as a path condition
-      "\tx = 1 // {heap: [], pcs_added: []}",
-      "\tx = 2 // (0.0<🐉$k@4@16🐉) ? {heap: [P(y)], pcs_added: []} : {heap: [Q(y)], pcs_added: []}"))
+      commented("\tx = 1", "true", "true"),
+      commented("\tx = 2", "(0.0<🦁mce_pTaken@4@16🦁) ? P(y) : Q(y)", "true")))
   }
 
   /** A chunk that is printed as `name(argument)` and holds `value`. */
@@ -543,8 +878,7 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     // On the second path, the value is not named after the chunk of the first path, P(x_2_2).
     assert(f.annotated(source)(1) ==
-      "\tx = 1 // (y == null) ? {heap: [P(x)], pcs_added: [(y == null), (P(x) != UNIT)]} : " +
-        "{heap: [P(x)], pcs_added: [(y != null), (P(x) != UNIT)]}")
+      commented("\tx = 1", "P(x)", "(y == null) ? (y == null && P(x) != UNIT) : (y != null && P(x) != UNIT)"))
   }
 
   test("a value that no chunk holds any more is named after the chunk that first held it on the same path") {
@@ -560,10 +894,9 @@ class SourceAnnotationTests extends AnyFunSuite {
       })
 
     assert(f.annotated(source).slice(1, 3) == Seq(
-      "\tx = 1 // (y == null) ? {heap: [P(x)], pcs_added: [(y == null)]} : {heap: [Q(y)], pcs_added: [(y != null)]}" +
-        " // x_2_2 = x; Pとx_2_2と_2_2 = P(x_2_2); Qとyと_2_2 = Q(y)",
-      "\tx = 2 // (y == null) ? {heap: [], pcs_added: [(Pとx_2_2と_2_2 != UNIT)]} : " +
-        "{heap: [], pcs_added: [(Qとyと_2_2 != UNIT)]}"))
+      commented("\tx = 1 // x_2_2 = x; Pとx_2_2と_2_2 = P(x_2_2); Qとyと_2_2 = Q(y)",
+        "(y == null) ? P(x) : Q(y)", "(y == null) ? (y == null) : (y != null)"),
+      commented("\tx = 2", "true", "(y == null) ? (Pとx_2_2と_2_2 != UNIT) : (Qとyと_2_2 != UNIT)")))
   }
 
   test("a value is named after a chunk that holds it later on its path, but not after a chunk of another path") {
@@ -580,9 +913,9 @@ class SourceAnnotationTests extends AnyFunSuite {
       () => f.executed(assignment(3), state(1), isHeld, Not(yIsNull), otherIsHeld))
 
     assert(f.annotated(source).slice(1, 3) == Seq(
-      "\tx = 1 // {heap: [], pcs_added: [(Pとyと_3_2 != UNIT)]}",
-      "\tx = 2 // (y == null) ? {heap: [P(y), Q(y)], pcs_added: [(y == null)]} : {heap: [], pcs_added: [(y != null)]}" +
-        " // Pとyと_3_2 = P(y)"))
+      commented("\tx = 1", "true", "Pとyと_3_2 != UNIT"),
+      commented("\tx = 2 // Pとyと_3_2 = P(y)",
+        "(y == null) ? (P(y) && Q(y)) : true", "(y == null) ? (y == null) : (y != null)")))
   }
 
   /** What an instance of a predicate holds: the snapshot of the instance. */
@@ -603,8 +936,8 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     assert(f.annotated(source).slice(1, 3) == Seq(
       // the name is defined where the instance first has this content, and not where the expression is evaluated
-      "\tx = 1 // {heap: [P(y)], pcs_added: []} // Qとyと_2_2 = unfolding P(y) in Q(y)",
-      "\tx = 2 // {heap: [P(y)], pcs_added: [(Qとyと_2_2 != UNIT)]}"))
+      commented("\tx = 1 // Qとyと_2_2 = unfolding P(y) in Q(y)", "P(y)", "true"),
+      commented("\tx = 2", "P(y)", "Qとyと_2_2 != UNIT")))
   }
 
   test("without a state that has the predicate instance, the value is named at the statement that unfolded it") {
@@ -619,8 +952,8 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.executed(second, state(1), isHeld)
 
     assert(f.annotated(source).slice(1, 3) == Seq(
-      "\tx = 1 // {heap: [], pcs_added: []}",
-      "\tx = 2 // {heap: [], pcs_added: [(Qとyと_3_2 != UNIT)]} // Qとyと_3_2 = unfolding P(y) in Q(y)"))
+      commented("\tx = 1", "true", "true"),
+      commented("\tx = 2 // Qとyと_3_2 = unfolding P(y) in Q(y)", "true", "Qとyと_3_2 != UNIT")))
   }
 
   test("a value from an unfolding expression is printed as the chunk of a state that holds it, and keeps its name") {
@@ -636,9 +969,9 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.executed(assignment(4), state(1), isHeld, BuiltinEquals(heldValue, viper.silicon.state.terms.Unit))
 
     assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
-      "\tx = 1 // {heap: [acc(P(y), 1/2)], pcs_added: []} // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)",
-      "\tx = 2 // {heap: [Q(y)], pcs_added: [(Q(y) != UNIT)]}",
-      "\tx = 3 // {heap: [], pcs_added: [(Qとyと_2_2 == UNIT)]}"))
+      commented("\tx = 1 // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)", "acc(P(y), 1/2)", "true"),
+      commented("\tx = 2", "Q(y)", "Q(y) != UNIT"),
+      commented("\tx = 3", "true", "Qとyと_2_2 == UNIT")))
   }
 
   test("the instance is written as the expression unfolded it if its permission in the heap is not source code") {
@@ -656,9 +989,9 @@ class SourceAnnotationTests extends AnyFunSuite {
 
     val lines = f.annotated(source).slice(1, 3)
     // a definition with that name would not be source code, and neither would the path condition about the value
-    assert(lines.head.endsWith(" // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)"))
-    assert(lines.head.contains("{heap: [acc(P(y), 🐉$k@4@16🐉)], pcs_added: []}"))
-    assert(lines(1).endsWith(", pcs_added: [(Qとyと_2_2 != UNIT)]}"))
+    assert(lines.head ==
+      commented("\tx = 1 // Qとyと_2_2 = unfolding acc(P(y), 1/2) in Q(y)", "acc(P(y), 🦁mce_pTaken@4@16🦁)", "true"))
+    assert(lines(1).endsWith("\n\t// path conditions added: Qとyと_2_2 != UNIT"))
   }
 
   test("another predicate that held the snapshot of the unfolded instance first is not taken for the instance") {
@@ -675,10 +1008,10 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.executed(third, state(1, inner), isHeld)
 
     assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
-      "\tx = 1 // {heap: [P(y)], pcs_added: []}",
-      "\tx = 2 // {heap: [R(y)], pcs_added: []}",
+      commented("\tx = 1", "P(y)", "true"),
+      commented("\tx = 2", "R(y)", "true"),
       // P(y) cannot be unfolded into Q(y)
-      "\tx = 3 // {heap: [R(y)], pcs_added: [(Qとyと_4_2 != UNIT)]} // Qとyと_4_2 = unfolding R(y) in Q(y)"))
+      commented("\tx = 3 // Qとyと_4_2 = unfolding R(y) in Q(y)", "R(y)", "Qとyと_4_2 != UNIT")))
   }
 
   test("a chunk of another path that equals one from an unfolding expression is a chunk of the states of its path") {
@@ -702,10 +1035,10 @@ class SourceAnnotationTests extends AnyFunSuite {
       })
 
     assert(f.annotated("func test() {\n\tx = 1\n\tx = 2\n\tx = 3\n}").slice(1, 4) == Seq(
-      "\tx = 1 // {heap: [P(y)], pcs_added: []} // Qとyと_2_2 = unfolding P(y) in Q(y)",
-      "\tx = 2 // (y == null) ? {heap: [P(y)], pcs_added: [(y == null), (Qとyと_2_2 != UNIT)]} : " +
-        "{heap: [Q(y)], pcs_added: [(y != null)]} // Qとyと_3_2 = Q(y)",
-      "\tx = 3 // (y == null) ? {heap: [P(y)], pcs_added: []} : {heap: [], pcs_added: [(Qとyと_3_2 != UNIT)]}"))
+      commented("\tx = 1 // Qとyと_2_2 = unfolding P(y) in Q(y)", "P(y)", "true"),
+      commented("\tx = 2 // Qとyと_3_2 = Q(y)",
+        "(y == null) ? P(y) : Q(y)", "(y == null) ? (y == null && Qとyと_2_2 != UNIT) : (y != null)"),
+      commented("\tx = 3", "(y == null) ? P(y) : true", "(y == null) ? true : (Qとyと_3_2 != UNIT)")))
   }
 
   private lazy val half = FractionPermLiteral(Rational(1, 2))
@@ -734,7 +1067,7 @@ class SourceAnnotationTests extends AnyFunSuite {
       BuiltinEquals(z, temporary), And(BuiltinEquals(temporary, yValue), Greater(xValue(1), IntLiteral(0))))
 
     // the whole permission less a half plus a half
-    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [P(f(y))], pcs_added: []}")
+    assert(f.annotated(source)(1) == commented("\tx = 1", "P(f(y))", "true"))
   }
 
   test("nothing was taken from a chunk if the path conditions tell its arguments from those of the chunk to take from") {
@@ -743,7 +1076,7 @@ class SourceAnnotationTests extends AnyFunSuite {
     val taken = takenFrom(f, BuiltinEquals(yValue, z))
     f.executed(assignment(2), state(1, instanceOf(yValue, PermMinus(half, taken))), Not(BuiltinEquals(z, yValue)))
 
-    assert(f.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), 1/2)], pcs_added: []}")
+    assert(f.annotated(source)(1) == commented("\tx = 1", "acc(P(y), 1/2)", "true"))
   }
 
   test("an amount that Silicon took stays as it is while the path conditions do not say whether the chunk is that one") {
@@ -756,8 +1089,8 @@ class SourceAnnotationTests extends AnyFunSuite {
     f.executed(assignment(3), state(1, chunk), isThatChunk)
 
     assert(f.annotated(source).slice(1, 3) == Seq(
-      "\tx = 1 // {heap: [acc(P(x), (1.0-🦁mce_pTaken@8@15🦁))], pcs_added: []}",
-      "\tx = 2 // {heap: [acc(P(x), 1/2)], pcs_added: [(x == 5)]}"))
+      commented("\tx = 1", "acc(P(x), (1.0-🦁mce_pTaken@8@15🦁))", "true"),
+      commented("\tx = 2", "acc(P(x), 1/2)", "x == 5")))
   }
 
   /** A variable `p` of the source for a permission amount, and a state in which it has its value. */
@@ -776,18 +1109,18 @@ class SourceAnnotationTests extends AnyFunSuite {
     // A half is needed, and p is the whole permission: an assignment defines it as that fraction.
     val assigned = new Fixture
     assigned.executed(assignment(2), stateWithAmount(taking(assigned, half)), BuiltinEquals(pValue, FullPerm))
-    assert(assigned.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-1/2))], pcs_added: [(p == 1.0)]}")
+    assert(assigned.annotated(source)(1) == commented("\tx = 1", "acc(P(y), (p-1/2))", "p == 1.0"))
 
     // A half of p is needed, and p is not negative.
     val halved = new Fixture
     halved.executed(assignment(2), stateWithAmount(taking(halved, PermIntDiv(pValue, IntLiteral(2)))),
       PermLess(NoPerm, pValue))
-    assert(halved.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-(p/2)))], pcs_added: [(0.0<p)]}")
+    assert(halved.annotated(source)(1) == commented("\tx = 1", "acc(P(y), (p-(p/2)))", "0.0<p"))
 
     // A quarter is needed, and nothing is known about p: the amount that was taken stays as it is.
     val unknown = new Fixture
     unknown.executed(assignment(2), stateWithAmount(taking(unknown, FractionPermLiteral(Rational(1, 4)))))
-    assert(unknown.annotated(source)(1) == "\tx = 1 // {heap: [acc(P(y), (p-🦁mce_pTaken@8@15🦁))], pcs_added: []}")
+    assert(unknown.annotated(source)(1) == commented("\tx = 1", "acc(P(y), (p-🦁mce_pTaken@8@15🦁))", "true"))
   }
 
   test("a condition that only says that one location holds one value is left out") {
@@ -806,6 +1139,6 @@ class SourceAnnotationTests extends AnyFunSuite {
       Implies(yIsNull, sameValue))
 
     assert(f.annotated(source)(1) ==
-      "\tx = 1 // {heap: [P(x), P(5)], pcs_added: [((x == 5) ==> (x > 0)), ((y == null) ==> (P(x) == P(5)))]}")
+      commented("\tx = 1", "P(x) && P(5)", "((x == 5) ==> (x > 0)) && ((y == null) ==> (P(x) == P(5)))"))
   }
 }

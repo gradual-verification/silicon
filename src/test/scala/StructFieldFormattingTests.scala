@@ -13,7 +13,7 @@ import viper.silicon.common.collections.immutable.InsertionOrderedSet
 import viper.silicon.logger.{LogConfig, MemberSymbExLog, SymbExLog, SymbExLogger}
 import viper.silicon.resources.FieldID
 import viper.silicon.state.{BasicChunk, BasicChunkIdentifier, Heap, Identifier, State, Store}
-import viper.silicon.state.terms.{App, BuiltinEquals, DomainFun, FullPerm, IntLiteral, Term, Var, sorts}
+import viper.silicon.state.terms.{App, BuiltinEquals, DomainFun, FullPerm, IntLiteral, Sort, Term, Var, sorts}
 import viper.silicon.verifier.Verifier
 import viper.silver.ast
 
@@ -142,5 +142,42 @@ class StructFieldFormattingTests extends AnyFunSuite {
     assert(f.logger.formatTerm(temporary, state, pcs) == "value.#1")
     // Once the field no longer holds that value either, the first equal variable is used.
     assert(f.logger.formatTerm(temporary, f.state, pcs) == "old(x_V0)")
+  }
+
+  test("a field of a struct value that is built from the values of its fields is printed as that value") {
+    val f = new Fixture
+    def tuple(fields: Term*): Term = {
+      val sort = sorts.UserSort(Identifier(fields.map(_.sort).mkString("Tuple2[", ", ", "]")))
+      App(DomainFun(Identifier(s"tuple2[$sort]"), fields.map(_.sort), sort), fields)
+    }
+    def field(index: Int, value: Term, sort: Sort = sorts.Int): Term =
+      App(DomainFun(Identifier(s"get${index}of2[$sort]"), Seq(value.sort), sort), Seq(value))
+    val pair = tuple(IntLiteral(7), IntLiteral(2))
+    val nested = tuple(pair, IntLiteral(3))
+    // `fn$$2 := tuple2(tuple2(7, 2), 3)`: the encoding assigns a struct value to a temporary, and then its fields
+    // to the locations of the struct
+    val temporary = Var(Identifier("fn$$2", "@", "3"), nested.sort, false)
+    val pcs = InsertionOrderedSet[Term](Seq(BuiltinEquals(temporary, nested)))
+
+    assert(f.logger.formatTerm(field(0, pair), f.state, noPcs) == "7")
+    assert(f.logger.formatTerm(field(1, temporary), f.state, pcs) == "3")
+    // a field of a field that is a struct
+    val inner = field(0, temporary, pair.sort)
+    assert(f.logger.formatTerm(field(1, inner), f.state, pcs) == "2")
+    // the fields of a struct value that is not built from them keep their encoding
+    assert(f.logger.formatTerm(field(1, temporary), f.state, noPcs).contains("get1of2"))
+  }
+
+  test("a temporary of the encoding that is the address of a field is printed as that address") {
+    val f = new Fixture
+    // `fn$$0 := value; fn$$1 := ShStructget0of2(fn$$0)`: the encoding copies the address of a field that is a
+    // struct before it accesses the fields of that struct
+    val copy = Var(Identifier("fn$$0", "@", "1"), sorts.Ref, false)
+    val inner = Var(Identifier("fn$$1", "@", "2"), sorts.Ref, false)
+    val pcs = InsertionOrderedSet[Term](Seq(
+      BuiltinEquals(copy, f.receiver), BuiltinEquals(inner, f.getter("ShStructget0of2", copy))))
+
+    assert(f.logger.formatTerm(inner, f.state, pcs) == "&value.#0")
+    assert(f.logger.formatBasicChunk(f.chunk(f.getter("ShStructget1of2", inner)), f.state, pcs) == "value.#0.#1")
   }
 }

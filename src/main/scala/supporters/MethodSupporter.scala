@@ -111,7 +111,7 @@ trait DefaultMethodVerificationUnitProvider extends VerifierComponent { v: Verif
                  v3.symbExLog.closeScope(sepIdentifier)
                   exec(s3, body, v3)((s4, v4) => {
                     val sepIdentifier = v4.symbExLog.openScope(new EndRecord(s4, v4.decider.pcs))
-                    v4.symbExLog.populateSnaps(s4, method)
+                    v4.symbExLog.populateSnaps(s4, method, v4.decider.pcs.assumptions)
                     v4.symbExLog.closeScope(sepIdentifier)
                     consumes(s4, posts, false, postViolated, v4)((_, _, _) =>
                       Success())

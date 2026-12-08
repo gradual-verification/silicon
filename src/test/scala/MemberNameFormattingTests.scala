@@ -23,6 +23,7 @@ class MemberNameFormattingTests extends AnyFunSuite {
   override protected def withFixture(test: NoArgTest): Outcome = SymbExLogger.synchronized {
     val previousConfig = Verifier.config
     val previousFinder = SymbExLogger.sourceNameFinder
+    val previousMemberFinder = SymbExLogger.sourceNameInMember
     val previousReceivers = SymbExLogger.hasReceiver
     val previousLoggers = SymbExLogger.loggers.keySet.toSet
     Verifier.config = new Config(Seq())
@@ -38,6 +39,7 @@ class MemberNameFormattingTests extends AnyFunSuite {
     try super.withFixture(test)
     finally {
       SymbExLogger.sourceNameFinder = previousFinder
+      SymbExLogger.sourceNameInMember = previousMemberFinder
       SymbExLogger.hasReceiver = previousReceivers
       SymbExLogger.loggers.keys.filterNot(previousLoggers.contains).toList.foreach { logger =>
         SymbExLogger.loggers.remove(logger)
@@ -49,9 +51,8 @@ class MemberNameFormattingTests extends AnyFunSuite {
   private def info(sourceName: Option[String]): ast.Info =
     sourceName.fold[ast.Info](ast.NoInfo)(name => ast.SimpleInfo(Seq(name)))
 
-  private def newLogger(): MemberSymbExLog = {
+  private def newLogger(member: ast.Method = ast.Method("test", Nil, Nil, Nil, Nil, None)()): MemberSymbExLog = {
     val config = LogConfig.default()
-    val member = ast.Method("test", Nil, Nil, Nil, Nil, None)()
     // Formatting does not inspect the member's path-condition stack.
     new MemberSymbExLog(SymbExLog(config), config, member, null)
   }
@@ -398,6 +399,26 @@ class MemberNameFormattingTests extends AnyFunSuite {
     // and so is any other argument (see InterfaceValueFormattingTests)
     assert(logger.formatBasicChunk(instance(encodedName, interfaceValue, interfaceValue), stateWithSelf(), noPcs) ==
       "self.Owns(self)")
+  }
+
+  test("a function or predicate is named as the source of the logged member names it") {
+    // A front end in whose source the name depends on where it is used, e.g. on how the file of the member imports
+    // the package that declares it. The application that is recorded can be of another file, e.g. of the
+    // postcondition of a function that the member calls.
+    val user = ast.Method("user", Nil, Nil, Nil, Nil, None)()
+    SymbExLogger.sourceNameInMember =
+      Some((node, member) => SymbExLogger.sourceName(node).map(name => if (member == user) "pkg." + name else name))
+    val (functionName, predicateName) = ("apply_deadbeef_F", "valid_deadbeef_F")
+    val current = state(predicates = Seq(predicate(predicateName, Some("valid"))))
+
+    Seq(user -> "pkg.", ast.Method("declarer", Nil, Nil, Nil, Nil, None)() -> "").foreach { case (member, qualifier) =>
+      val logger = newLogger(member)
+      logger.functionApps.update(functionTerm(functionName), application(functionName, Some("apply")))
+      assert(logger.formatTerm(functionTerm(functionName), current, noPcs) == s"${qualifier}apply(7, 9)")
+      assert(logger.formatBasicChunk(chunk(predicateName), current, noPcs) == s"${qualifier}valid(1) == UNIT")
+      logger.registerPredicateAccess(access(predicateName, Some("valid")), Seq(IntLiteral(1)))
+      assert(logger.formatBasicChunk(chunk(predicateName), current, noPcs) == s"${qualifier}valid(1) == UNIT")
+    }
   }
 
   test("without a front end that reports receivers, a member is applied to all its arguments") {
